@@ -37,6 +37,21 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 const DEBUGGER_TYPES = ["CRACK_TXT_DEBUGGER_START_V26", "CRACK_TXT_DEBUGGER_CLICK_V26", "CRACK_TXT_DEBUGGER_STOP_V26", "CRACK_TXT_DEBUGGER_KEY_V30", "CRACK_TXT_DEBUGGER_REPLACE_TEXT_V40"];
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (message?.type !== "CRACK_TXT_ENSURE_SCRIPTS") return;
+  const tabId = sender.tab?.id;
+  if (!tabId) {
+    sendResponse({ ok: false, error: "no-tab" });
+    return;
+  }
+  (async () => {
+    await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["autofill/page-bridge.js"] }).catch(() => {});
+    await chrome.scripting.executeScript({ target: { tabId }, files: ["autofill/parser.js", "autofill/content.js"] });
+    return { ok: true };
+  })().then(sendResponse).catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
+  return true;
+});
+
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const tabId = sender.tab?.id;
   if (!tabId) return;
   if (!DEBUGGER_TYPES.includes(message?.type)) return;

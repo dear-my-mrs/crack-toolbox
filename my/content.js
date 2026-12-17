@@ -443,7 +443,11 @@
     if (!fillKeys.length && !read.files?.patchnote) {
       return { ok: false, error: '선택한 항목에 해당하는 파일이 최신 폴더에 없어요.' };
     }
-    const api = await waitFor(() => window.__CRACK_TXT_AUTOFILL_API__, 6000, 100);
+    let api = window.__CRACK_TXT_AUTOFILL_API__;
+    if (!api) {
+      await sendBg({ type: 'CRACK_TXT_ENSURE_SCRIPTS' });
+      api = await waitFor(() => window.__CRACK_TXT_AUTOFILL_API__, 6000, 100);
+    }
     if (!api) return { ok: false, error: 'TXT 자동 입력 스크립트가 아직 준비되지 않았어요. 잠시 후 다시 시도해 주세요.' };
     if (!fillKeys.length && read.files.patchnote) {
       await api.runConfirmPatchOnly({

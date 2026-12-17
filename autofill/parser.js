@@ -638,7 +638,7 @@
 
     (parsed.start || []).forEach((item, index) => {
       if (item.name.length > 12) fail("start", `시작 설정 ${index + 1} 이름이 12자를 넘습니다: ${item.name}`);
-      if (item.prologue.length > 1000) fail("start", `시작 설정 ${index + 1}(${item.name}) 프롤로그가 1000자를 넘습니다. (${item.prologue.length}자)`);
+      if (item.prologue.length > 1500) fail("start", `시작 설정 ${index + 1}(${item.name}) 프롤로그가 1500자를 넘습니다. (${item.prologue.length}자)`);
       if (item.situation.length > 1000) fail("start", `시작 설정 ${index + 1}(${item.name}) 시작 상황이 1000자를 넘습니다. (${item.situation.length}자)`);
       if (item.playGuide.length > 500) fail("start", `시작 설정 ${index + 1}(${item.name}) 플레이 가이드가 500자를 넘습니다. (${item.playGuide.length}자)`);
       if (item.recommendations.length > 3) fail("start", `시작 설정 ${index + 1}(${item.name}) 추천 답변이 3개를 넘습니다.`);

@@ -227,6 +227,7 @@ async function sendToPage(tabId, payload) {
     const response = await chrome.tabs.sendMessage(tabId, payload);
     if (response) return response;
   } catch (_) {}
+  await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["autofill/page-bridge.js"] }).catch(() => {});
   await chrome.scripting.executeScript({ target: { tabId }, files: ["autofill/parser.js", "autofill/content.js"] });
   return await chrome.tabs.sendMessage(tabId, payload);
 }
