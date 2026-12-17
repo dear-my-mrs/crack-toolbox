@@ -93,57 +93,156 @@
   // ===================== 원문 읽기 =====================
   // 화면에 렌더된 본문에는 마크다운 주석이 없다. 렌더러가 지운다.
   // 원문은 API 응답의 content 필드에 있다. 읽기만 하고 쓰지 않는다.
+  const msgId = m => (m && (m._id || m.id || m.messageId)) || "";
+  const msgTs = m => {
+    const raw = m && (m.createdAt || m.created_at || m.updatedAt);
+    if (raw) { const t = Date.parse(raw); if (!isNaN(t)) return t; }
+    const id = String(msgId(m));
+    if (/^[0-9a-f]{24}$/i.test(id)) return parseInt(id.slice(0, 8), 16) * 1000;
+    return 0;
+  };
+  // API가 최신순으로 주든 과거순으로 주든, 대화가 아무리 길어져도 항상 '배열 끝 = 최신'으로 맞춘다.
+  function normalizeMessages(list) {
+    if (!Array.isArray(list) || !list.length) return [];
+    const seen = new Set(), out = [];
+    for (const m of list) {
+      if (!m || typeof m !== "object") continue;
+      const id = msgId(m);
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      out.push(m);
+    }
+    if (out.length <= 1) return out;
+    const first = out[0], last = out[out.length - 1];
+    let newestFirst = null;
+    if (!last?.parentTurnId && first?.parentTurnId) newestFirst = true;
+    else if (!first?.parentTurnId && last?.parentTurnId) newestFirst = false;
+    if (newestFirst === null) {
+      const t0 = msgTs(first), t1 = msgTs(last);
+      if (t0 && t1 && t0 !== t1) newestFirst = t0 > t1;
+    }
+    if (newestFirst === null) {
+      for (let i = 0; i < out.length - 1; i++) {
+        const a = out[i], b = out[i + 1];
+        const aTurn = a?.turnId || msgId(a), bTurn = b?.turnId || msgId(b);
+        if (a?.parentTurnId && bTurn && a.parentTurnId === bTurn) { newestFirst = true; break; }
+        if (b?.parentTurnId && aTurn && b.parentTurnId === aTurn) { newestFirst = false; break; }
+      }
+    }
+    if (newestFirst) out.reverse();
+    return out;
+  }
+
   const Api = {
-    token() {
-      const p = ("; " + document.cookie).split("; access_token=");
-      return p.length === 2 ? decodeURIComponent(p.pop().split(";").shift()) : null;
+    lastError: "",
+    cookieToken() {
+      const parts = ("; " + document.cookie).split("; access_token=");
+      if (parts.length < 2) return null;
+      for (let i = parts.length - 1; i >= 1; i--) {
+        const raw = parts[i].split(";")[0]?.trim();
+        if (raw) { try { return decodeURIComponent(raw); } catch (_) { return raw; } }
+      }
+      return null;
+    },
+    async bgToken() {
+      try {
+        const res = await chrome.runtime.sendMessage({ type: "CRACK_QA_TOKEN" });
+        return res?.token || null;
+      } catch (_) { return null; }
+    },
+    async token(forceBg = false) {
+      if (!forceBg) {
+        const ck = this.cookieToken();
+        if (ck) return ck;
+      }
+      return (await this.bgToken()) || this.cookieToken();
     },
     async get(path, tries = 3) {
-      const tk = this.token();
-      if (!tk) throw new Error("access_token 쿠키 없음");
+      let tk = await this.token(false);
+      if (!tk) { this.lastError = "access_token 쿠키 없음"; throw new Error(this.lastError); }
       let last;
       for (let i = 0; i < tries; i++) {
+        const ac = new AbortController();
+        const timer = setTimeout(() => ac.abort(), 20000);
         try {
-          const r = await fetch(API_BASE + path, { headers: { Authorization: "Bearer " + tk, platform: "web" } });
-          if (r.ok) return await r.json();
-          if (r.status === 429) { last = new Error("요청 제한(429)"); await sleep(2000 * (i + 1)); continue; }
-          last = new Error("HTTP " + r.status);
-        } catch (e) { last = e; }
-        await sleep(600 * (i + 1));
+          const r = await fetch(API_BASE + path, {
+            headers: { Authorization: "Bearer " + tk, platform: "web", Accept: "application/json" },
+            signal: ac.signal,
+            cache: "no-store"
+          });
+          clearTimeout(timer);
+          if (r.ok) { this.lastError = ""; return await r.json(); }
+          if (r.status === 401 || r.status === 403) {
+            const fresh = await this.token(true);
+            if (fresh && fresh !== tk) { tk = fresh; continue; }
+            last = new Error(`인증 오류(${r.status})`);
+          } else if (r.status === 429) {
+            last = new Error("요청 제한(429)");
+            await sleep(2500 * (i + 1));
+            continue;
+          } else {
+            last = new Error("HTTP " + r.status);
+          }
+        } catch (e) {
+          clearTimeout(timer);
+          last = e?.name === "AbortError" ? new Error("API 응답 지연") : e;
+        }
+        await sleep(800 * (i + 1));
       }
+      this.lastError = String(last?.message || last || "API 오류");
       throw last;
     },
+    urlRoomId() {
+      const p = location.pathname;
+      const m = p.match(/\/stories\/[^/?#]+\/episodes\/([A-Za-z0-9_-]+)/)
+             || p.match(/\/(?:episodes|chats|chat)\/([A-Za-z0-9_-]+)/);
+      if (m) return m[1];
+      try {
+        const q = new URLSearchParams(location.search);
+        return q.get("episodeId") || q.get("chatroomId") || q.get("chatId") || null;
+      } catch (_) { return null; }
+    },
     async resolveRoom() {
-      const m = location.pathname.match(/\/stories\/([a-f0-9]+)\/episodes\/([a-f0-9]+)/);
-      if (m) return m[2];
-      const s = location.pathname.match(/\/stories\/([a-f0-9]+)/);
+      const fromUrl = this.urlRoomId();
+      if (fromUrl) return fromUrl;
+      const s = location.pathname.match(/\/stories\/([^/?#]+)/);
       const sid = s ? s[1] : null;
       const list = await this.get("/chats?limit=40");
       const chats = list?.data?.chats || [];
-      const hit = chats.find(c => (c.story?._id || c.storyId || c.character?._id || c.story?.id) === sid) || chats[0];
+      const hit = (sid && chats.find(c => (c.story?._id || c.storyId || c.character?._id || c.story?.id) === sid)) || chats[0];
       return hit?._id || hit?.id || null;
     },
-    // 이 API 는 대화 '처음'부터 돌려준다. limit 을 작게 주면 초반 메시지만 온다.
-    // 크게 받고 커서로 끝까지 따라간 뒤, 뒤에서부터 찾는다.
-    async allMessages(per = 300, maxPages = 5) {
+    // 진행 중 폴링용: 전체 대화 대신 최신 N개만 가볍게 읽어 429 차단을 막는다.
+    async recentMessages(limit = 30) {
+      const urlId = this.urlRoomId();
+      if (urlId && urlId !== chatroomId) chatroomId = urlId;
+      if (!chatroomId) return [];
+      const d = await this.get(`/chats/${chatroomId}/messages?limit=${limit}`);
+      const arr = d?.data?.messages || d?.data?.list || [];
+      return normalizeMessages(arr);
+    },
+    // 전체 회수용: 서버가 페이지당 개수를 작게 끊어 줘도 nextCursor가 있는 동안 끝까지 따라간다.
+    async allMessages(per = 100, maxPages = 30) {
+      const urlId = this.urlRoomId();
+      if (urlId && urlId !== chatroomId) chatroomId = urlId;
       if (!chatroomId) return [];
       let out = [], cursor = null;
+      const seenCursors = new Set();
       for (let i = 0; i < maxPages; i++) {
         const q = `/chats/${chatroomId}/messages?limit=${per}` +
                   (cursor ? `&cursor=${encodeURIComponent(cursor)}` : "");
         const d = await this.get(q);
         const arr = d?.data?.messages || d?.data?.list || [];
+        if (!arr.length) break;
         out = out.concat(arr);
         const nc = d?.data?.nextCursor || d?.data?.next_cursor || d?.data?.cursor || null;
-        if (!nc || arr.length < per) break;
+        if (!nc || seenCursors.has(nc)) break;
+        seenCursors.add(nc);
         cursor = nc;
       }
-      // 실제 API 는 최신 메시지부터 준다 (2026-10-28 확인: 맨 끝이 첫 인사 메시지, parentTurnId 없음).
-      // 아래 코드는 전부 '배열 끝 = 최신'을 가정하므로 여기서 순서를 맞춘다.
-      if (out.length > 1 && !out[out.length - 1]?.parentTurnId && out[0]?.parentTurnId) out.reverse();
-      return out;
+      return normalizeMessages(out);
     },
-    async latest(n = 1) { return (await this.allMessages()).slice(-n); }
+    async latest(n = 1) { return (await this.recentMessages(Math.max(10, n))).slice(-n); }
   };
 
   // 마크다운 주석 한 줄을 찾아 | 로 자른다. 칸 이름은 시나리오가 정한다.
@@ -276,65 +375,170 @@
   ];
 
   // ===================== DOM =====================
-  const getEditor = () => document.querySelector(SEL.editor);
-  const cleanText = el => (el?.textContent || "").replace(/\u200B/g, "").replace(/\u00A0/g, " ").trim();
+  const visible = el => !!(el && el.isConnected && el.getClientRects().length > 0);
+  const getEditor = () =>
+    document.querySelector(SEL.editor) ||
+    document.querySelector('[contenteditable="true"].__chat_input_textarea, div[role="textbox"][contenteditable="true"], textarea.__chat_input_textarea');
+  const cleanText = el => {
+    const raw = (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) ? el.value : el?.textContent;
+    return (raw || "").replace(/\u200B/g, "").replace(/\u00A0/g, " ").trim();
+  };
   const isEmpty = ed => cleanText(ed).length === 0;
   const groupIds = () => new Set([...document.querySelectorAll(SEL.group)].map(e => e.getAttribute("data-message-group-id")));
-  const bodyOf = el => (el.querySelector(SEL.markdown)?.innerText || "").trim();
-  const isDone = el => [...el.querySelectorAll("svg path")].some(p => (p.getAttribute("d") || "").startsWith(SEL.rerollPath));
+  const bodyOf = el => (el?.querySelector('.wrtn-markdown, [class*="wrtn-markdown"], [class*="markdown-body"]')?.innerText || "").trim();
+  const isDone = el => !!(el && [...el.querySelectorAll("svg path")].some(p => (p.getAttribute("d") || "").startsWith(SEL.rerollPath)));
 
+  function isGenerating() {
+    for (const b of document.querySelectorAll("button")) {
+      if (b.closest("#" + PANEL_ID) || !visible(b) || b.disabled) continue;
+      const lab = (b.getAttribute("aria-label") || b.getAttribute("title") || "").trim(), t = cleanText(b);
+      if (/^(생성\s*(중단|중지)|답변\s*(중단|중지)|중단|중지|stop(\s*generating)?)$/i.test(lab) ||
+          /^(생성\s*(중단|중지)|답변\s*(중단|중지))$/.test(t)) return true;
+    }
+    return false;
+  }
+
+  const NON_SEND_LABEL = /추천|첨부|파일|이미지|모델|음성|마이크|중단|중지|취소|메뉴|더보기|옵션|단축어|슬래시|이모지|설정|닫기/i;
   function getSendButton(editor) {
     if (!editor) return null;
+    // 1) 전송 아이콘 SVG 경로 또는 명시적인 전송 라벨/submit 버튼을 먼저 찾는다 (추천답변 등 다른 버튼 오클릭 방지).
+    let p = editor.parentElement;
+    const scopeBtns = [];
+    for (let n = 0; n < 6 && p; n++, p = p.parentElement) {
+      for (const b of [...p.querySelectorAll("button")].reverse()) {
+        if (b.closest("#" + PANEL_ID) || b.closest(SEL.group)) continue;
+        if (!scopeBtns.includes(b)) scopeBtns.push(b);
+        const d = [...b.querySelectorAll("svg path")].map(x => x.getAttribute("d") || "").join(" ");
+        if (d && SEL.sendPath.every(s => d.includes(s))) return b;
+        const lab = (b.getAttribute("aria-label") || b.getAttribute("title") || "").trim();
+        const txt = cleanText(b);
+        if (/전송|보내기|^send$/i.test(lab) || /^(전송|보내기)$/.test(txt)) return b;
+      }
+    }
+    const submit = scopeBtns.find(b => b.type === "submit" && !NON_SEND_LABEL.test(b.getAttribute("aria-label") || ""));
+    if (submit) return submit;
+    // 2) 폴백: 입력칸 옆 컨테이너의 오른쪽 끝 버튼 (비전송 툴바 버튼 제외)
     const box = editor.parentElement?.parentElement;
     if (box) {
-      const b = [...box.querySelectorAll("button")].filter(x => !x.closest("#" + PANEL_ID));
-      if (b.length) return b[b.length - 1];
+      const cand = [...box.querySelectorAll("button")].filter(b => {
+        if (b.closest("#" + PANEL_ID) || b.closest("[data-crack-ui-bottom-model-group]")) return false;
+        const lab = (b.getAttribute("aria-label") || b.getAttribute("title") || "").trim();
+        const txt = cleanText(b);
+        if (NON_SEND_LABEL.test(lab) || NON_SEND_LABEL.test(txt)) return false;
+        return visible(b);
+      });
+      if (cand.length) return cand[cand.length - 1];
     }
-    let p = editor.parentElement;
-    for (let n = 0; n < 6 && p; n++, p = p.parentElement)
-      for (const b of [...p.querySelectorAll("button")].reverse()) {
-        if (b.closest("#" + PANEL_ID)) continue;
-        const d = b.querySelector("svg path")?.getAttribute("d") || "";
-        if (SEL.sendPath.every(s => d.includes(s))) return b;
-      }
     return null;
   }
 
+  function clearEditor(editor) {
+    if (!editor || isEmpty(editor)) return;
+    if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
+      const proto = editor instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      if (setter) setter.call(editor, ""); else editor.value = "";
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      return;
+    }
+    try { editor.focus({ preventScroll: true }); } catch (_) {}
+    try {
+      const s = window.getSelection(), r = document.createRange();
+      r.selectNodeContents(editor); s.removeAllRanges(); s.addRange(r);
+      document.execCommand("selectAll", false, null);
+      document.execCommand("delete", false, null);
+    } catch (_) {}
+    if (!isEmpty(editor)) {
+      try {
+        const s = window.getSelection(), r = document.createRange();
+        r.selectNodeContents(editor); s.removeAllRanges(); s.addRange(r);
+        editor.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "deleteContentBackward" }));
+      } catch (_) {}
+    }
+    if (!isEmpty(editor)) {
+      editor.innerHTML = "";
+      try { editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" })); }
+      catch (_) { editor.dispatchEvent(new Event("input", { bubbles: true })); }
+    }
+  }
+
   function insertText(editor, text) {
-    editor.focus({ preventScroll: true });
-    const s = window.getSelection(), r = document.createRange();
-    r.selectNodeContents(editor); r.collapse(false); s.removeAllRanges(); s.addRange(r);
+    if (!editor) return false;
+    const target = String(text ?? "");
+    if (editor instanceof HTMLTextAreaElement || editor instanceof HTMLInputElement) {
+      const proto = editor instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+      const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+      try { editor.focus({ preventScroll: true }); } catch (_) {}
+      if (setter) setter.call(editor, target); else editor.value = target;
+      editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: target }));
+      editor.dispatchEvent(new Event("change", { bubbles: true }));
+      return !isEmpty(editor);
+    }
+    try { editor.focus({ preventScroll: true }); } catch (_) {}
+    try {
+      const s = window.getSelection(), r = document.createRange();
+      r.selectNodeContents(editor); r.collapse(false); s.removeAllRanges(); s.addRange(r);
+    } catch (_) {}
     let ok = false;
-    try { ok = document.execCommand("insertText", false, text); } catch (_) {}
-    if (!ok || cleanText(editor) !== text.trim()) {
-      try { editor.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: text })); } catch (_) {}
+    try { ok = document.execCommand("insertText", false, target); } catch (_) {}
+    // 창에 포커스가 없을 때 execCommand가 실패해도 paste 이벤트로 에디터 내부 상태(Lexical 등)를 갱신한다.
+    if (!ok || cleanText(editor) !== target.trim()) {
+      if (!isEmpty(editor) && cleanText(editor) !== target.trim()) clearEditor(editor);
       if (isEmpty(editor)) {
-        editor.innerHTML = "";
-        for (const ln of String(text).split("\n")) { const p = document.createElement("p"); p.textContent = ln; editor.appendChild(p); }
-        try { editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: text })); }
-        catch (_) { editor.dispatchEvent(new Event("input", { bubbles: true })); }
+        try {
+          const dt = new DataTransfer();
+          dt.setData("text/plain", target);
+          editor.dispatchEvent(new ClipboardEvent("paste", { bubbles: true, cancelable: true, clipboardData: dt }));
+        } catch (_) {}
       }
+    }
+    if (isEmpty(editor)) {
+      try {
+        const dt = new DataTransfer();
+        dt.setData("text/plain", target);
+        editor.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertFromPaste", data: target, dataTransfer: dt }));
+      } catch (_) {}
+    }
+    if (isEmpty(editor)) {
+      try { editor.dispatchEvent(new InputEvent("beforeinput", { bubbles: true, cancelable: true, inputType: "insertText", data: target })); } catch (_) {}
+    }
+    if (isEmpty(editor)) {
+      editor.innerHTML = "";
+      for (const ln of target.split("\n")) { const p = document.createElement("p"); p.textContent = ln; editor.appendChild(p); }
+      try { editor.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: target })); }
+      catch (_) { editor.dispatchEvent(new Event("input", { bubbles: true })); }
     }
     return !isEmpty(editor);
   }
 
-  // 전송 버튼을 누른 뒤 실제로 나갔는지 본다: 입력칸이 비거나 새 메시지 칸이 생기면 성공.
-  async function confirmSent(editor, before) {
+  // 전송 버튼을 누른 뒤 실제로 나갔는지 본다: 새 메시지 묶음·생성 시작·입력칸 비워짐으로 확인하고 안 나갔으면 재시도.
+  async function confirmSent(editor, before, sentText = "") {
+    const hasNewGroup = () => [...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id")));
     for (let k = 0; k < 2; k++) {
       for (let i = 0; i < 20; i++) {          // 약 5초
         await sleep(250);
-        if (isEmpty(editor)) return true;
-        if ([...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id")))) return true;
+        if (hasNewGroup() || isGenerating()) return true;
+        if (isEmpty(editor)) {
+          await sleep(350);
+          if (hasNewGroup() || isGenerating() || isEmpty(editor)) return true;
+        }
       }
-      const b = getSendButton(editor);        // 안 나갔으면 한 번 더
-      if (b && !b.disabled) b.click(); else editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+      if (isEmpty(editor) && sentText) insertText(editor, sentText);
+      await sleep(120);
+      const b = await waitForSendButton(editor, 1500);
+      if (b && !b.disabled) press(b);
+      else {
+        const evOpt = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
+        editor.dispatchEvent(new KeyboardEvent("keydown", evOpt));
+        editor.dispatchEvent(new KeyboardEvent("keyup", evOpt));
+      }
     }
-    return isEmpty(editor);
+    return hasNewGroup() || isGenerating() || isEmpty(editor);
   }
 
-  async function waitForSendButton(editor, ms = 4000) {
+  async function waitForSendButton(editor, ms = 10000) {
     const t0 = Date.now();
-    while (Date.now() - t0 < ms) { const b = getSendButton(editor); if (b && !b.disabled) return b; await sleep(80); }
+    while (Date.now() - t0 < ms) { const b = getSendButton(editor); if (b && !b.disabled) return b; await sleep(100); }
     return getSendButton(editor);
   }
 
@@ -350,7 +554,6 @@
   //   <li><div class="… cursor-pointer …">            ← 클릭은 여기
   //     <div><div><span>/검열</span><span>제작자</span></div><span>설명</span></div>
   //     <div data-slash-command-row-actions>…</div>   ← "…" 버튼, 피함
-  const visible = el => el.getClientRects().length > 0;
   function findMenuItem(name, editor) {
     const needle = "/" + name;
     const exact = [], prefix = [];
@@ -414,7 +617,7 @@
     }
     const btn = await waitForSendButton(editor);
     if (!btn || btn.disabled) return { ok: false, error: "전송 버튼 없음/비활성" };
-    btn.click();
+    press(btn);
     return { ok: true, autoSent: false, argAttached: !!arg, found: !!item };
   }
 
@@ -443,12 +646,14 @@
   }
 
   function press(el) {
+    if (!el) return;
     const r = el.getBoundingClientRect();
-    const opt = { bubbles: true, cancelable: true, view: window,
+    const opt = { bubbles: true, cancelable: true, view: window, button: 0,
                   clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup"]) {
-      try { el.dispatchEvent(new MouseEvent(type, opt)); } catch (_) {}
-    }
+    try { el.dispatchEvent(new PointerEvent("pointerdown", { ...opt, pointerType: "mouse", isPrimary: true, buttons: 1 })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent("mousedown", { ...opt, buttons: 1 })); } catch (_) {}
+    try { el.dispatchEvent(new PointerEvent("pointerup", { ...opt, pointerType: "mouse", isPrimary: true, buttons: 0 })); } catch (_) {}
+    try { el.dispatchEvent(new MouseEvent("mouseup", { ...opt, buttons: 0 })); } catch (_) {}
     el.click();
   }
 
@@ -516,7 +721,7 @@
   async function chipsFromApi() {
     if (!apiOn) return [];
     try {
-      const msgs = await Api.allMessages();
+      const msgs = await Api.recentMessages(10);
       for (let i = msgs.length - 1; i >= 0; i--) {
         const m = msgs[i];
         if (!m || m.role === "user") continue;
@@ -532,8 +737,8 @@
     const t0 = Date.now();
     // 1) 자동 추천: 응답이 끝나고 몇 초 안에 원문(또는 화면 말풍선)에 생긴다
     let chips = await chipsFromApi();
-    while (!abort && !chips.length && !suggestionBubbles().length && Date.now() - t0 < 6000) {
-      await sleep(700); chips = await chipsFromApi();
+    while (!abort && state === "running" && !chips.length && !suggestionBubbles().length && Date.now() - t0 < 6000) {
+      await sleep(1200); chips = await chipsFromApi();
     }
     if (chips.length) return { ok: true, autoSent: false, needInsert: true, text: pickOne(chips), how: `자동 추천 ${chips.length}개 중 1` };
     if (suggestionBubbles().length) { const r = await clickBubble(n, "자동 추천"); if (r) return r; }
@@ -542,9 +747,9 @@
     let sb = getSuggestButton();
     if (sb && !sb.disabled) { setStatus(`${n + 1}턴 · 추천답변 받는 중`, "#c4b5fd"); press(sb); }
     let lastApi = 0, lastTxt = "", lastChange = Date.now();
-    while (!abort && Date.now() - t0 < limit) {
+    while (!abort && state === "running" && Date.now() - t0 < limit) {
       await sleep(250);
-      if (Date.now() - lastApi > 1500) {
+      if (Date.now() - lastApi > 2000) {
         lastApi = Date.now(); chips = await chipsFromApi();
         if (chips.length) return { ok: true, autoSent: false, needInsert: true, text: pickOne(chips), how: `추천답변 버튼 → ${chips.length}개 중 1` };
       }
@@ -554,7 +759,7 @@
       if (txt !== lastTxt) { lastTxt = txt; lastChange = Date.now(); }
       if (txt && Date.now() - lastChange >= 1200) return { ok: true, autoSent: false, text: txt, how: "추천답변 버튼 → 입력칸" };
     }
-    if (abort) return { ok: false, error: "정지됨" };
+    if (abort || state !== "running") return { ok: false, error: "정지됨" };
     return { ok: false, error: `추천답변이 ${Math.round(limit / 1000)}초 안에 안 나옴` + (document.hidden ? " (탭이 숨겨져 있었음)" : "") };
   }
 
@@ -578,14 +783,17 @@
   }
 
   // ===================== 이어서 생성 ([이어서] 턴) =====================
-  // 유저 입력 없이 모델이 이어 쓰게 한다. 버튼 위치를 실물로 못 봤으므로:
-  //   1) 화면 어디든 '이어서 …/계속 생성' 컨트롤이 있으면 누른다
-  //   2) 없으면 마지막 응답의 "메시지 옵션" 메뉴를 열어 그 안에서 찾는다
-  //   3) 끝내 없으면 @continue 문구(기본 @blank)를 보낸다 → 입력방식 열에 남는다
-  const CONT_RE = /^(이어서|계속)\s*(생성|쓰기|작성|하기)?(하기)?$/;
+  // 유저 입력 없이 모델이 이어 쓰게 한다:
+  //   1) 채팅 영역에 실제 '이어서 생성/계속 생성' 버튼이 있을 때만 누르고, 실제 생성 시작 여부까지 확인한다.
+  //   2) 버튼이 없거나 눌러도 생성이 시작되지 않으면 @continue 문구(기본 @blank)를 보내 멈추지 않게 한다.
+  const CONT_RE = /^(이어서|계속)\s*(생성|쓰기|작성|답변)(하기)?$/;
   function findContinueControl() {
     const els = [...document.querySelectorAll('button,[role="button"],[role="menuitem"],[role="option"]')]
-      .filter(el => !el.closest("#" + PANEL_ID) && visible(el) && !el.disabled);
+      .filter(el => {
+        if (el.closest("#" + PANEL_ID) || !visible(el) || el.disabled) return false;
+        if (el.closest('nav,aside,header,a[href],[role="navigation"],[role="dialog"]')) return false;
+        return true;
+      });
     const hit = els.filter(el => {
       const lab = (el.getAttribute("aria-label") || "").trim(), t = cleanText(el);
       return CONT_RE.test(lab) || CONT_RE.test(t);
@@ -602,11 +810,24 @@
     const t = document.activeElement || document.body;
     t.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
   };
-  async function useContinue(n) {
+  async function useContinue(n, before) {
     setStatus(`${n + 1}턴 · 이어서 생성 찾는 중`, "#c4b5fd");
-    // 크랙은 응답이 잘렸을 때만 '이어서 생성' 버튼을 보여 준다. 메시지 옵션 메뉴엔 없다(분기/수정/삭제).
+    await waitVisible();
+    if (abort || state !== "running") return { ok: false, aborted: true };
     const c = findContinueControl();
-    if (c) { press(c); return { ok: true, how: "이어서 버튼" }; }
+    if (!c) return { ok: false };
+    const la = latestAnswer();
+    const prevLen = la ? bodyOf(la).length : 0;
+    press(c);
+    for (let i = 0; i < 14; i++) {
+      await sleep(250);
+      if (isGenerating()) return { ok: true, how: "이어서 버튼" };
+      if (!c.isConnected || c.disabled || !visible(c)) return { ok: true, how: "이어서 버튼" };
+      if ([...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id"))))
+        return { ok: true, how: "이어서 버튼" };
+      const cur = latestAnswer();
+      if (cur && bodyOf(cur).length > prevLen + 2) return { ok: true, how: "이어서 버튼" };
+    }
     return { ok: false };
   }
 
@@ -619,69 +840,45 @@
       [...x.querySelectorAll("svg path")].some(p => (p.getAttribute("d") || "").startsWith(SEL.rerollPath)));
     if (!b || b.disabled) return { ok: false, error: "재생성 버튼 못 찾음" };
     press(b);
-    // 누르면 "재생성 지침" 창이 뜬다 (지침 입력칸 + 취소 / 답변 재생성). 지침은 비워 두고 '답변 재생성'.
-    const CONFIRM = /^(답변 재생성|재생성|다시 생성|확인|네|예)$/;
+    const CONFIRM = /^(답변\s*재생성|재생성(하기)?|다시\s*생성(하기)?|확인|네|예)(\s*[\d,]+.*)?$/;
+    const CANCEL = /취소|닫기/;
+    let dialogSeen = false;
     for (let i = 0; i < 25; i++) {
       await sleep(200);
-      const ok = [...document.querySelectorAll("button")].find(x =>
-        CONFIRM.test(cleanText(x)) && visible(x) && !x.disabled && !x.closest(SEL.group) && x !== b);
+      if (document.querySelector('[role="dialog"][data-state="open"]')) dialogSeen = true;
+      const ok = [...document.querySelectorAll("button")].find(x => {
+        if (!visible(x) || x.disabled || x.closest("#" + PANEL_ID) || x.closest(SEL.group) || x === b) return false;
+        const t = cleanText(x);
+        return !CANCEL.test(t) && (CONFIRM.test(t) || (x.closest('[role="dialog"]') && /재생성|다시\s*생성/.test(t)));
+      });
       if (ok) { press(ok); return { ok: true, how: "재생성 버튼 → 답변 재생성" }; }
     }
+    if (dialogSeen) { closeMenus(); return { ok: false, error: "재생성 확인 버튼 못 찾음" }; }
     return { ok: true, how: "재생성 버튼 (확인 창 없음)" };
   }
 
-  async function waitForResponse(before, sent, onTick, grow) {
-    const t0 = Date.now();
-    let target = null, lastLen = -1, lastGrow = Date.now();
-    while (!abort) {
-      const el = (Date.now() - t0) / 1000;
-      if (!target)
-        for (const g of document.querySelectorAll(SEL.group)) {
-          if (before.has(g.getAttribute("data-message-group-id"))) continue;
-          if (isEcho(bodyOf(g))) continue;
-          target = g; break;
-        }
-      // 이어서 생성이 새 메시지 대신 기존 응답을 늘리는 경우
-      if (!target && grow) {
-        const ge = (grow.id && document.querySelector(`[data-message-group-id="${CSS.escape(grow.id)}"]`)) || (grow.el.isConnected ? grow.el : null);
-        const b = ge ? bodyOf(ge) : "";
-        if (ge && (grow.changed ? (b.length >= 20 && b !== grow.text) : b.length > grow.from + 5)) { target = ge; grow.hit = true; }
-      }
-      if (target && !grow?.hit && isEcho(bodyOf(target))) { target = null; lastLen = -1; }
-
-      let len = 0;
-      if (target) {
-        len = bodyOf(target).length;
-        if (len !== lastLen) { lastLen = len; lastGrow = Date.now(); }
-      }
-      const q = target ? (Date.now() - lastGrow) / 1000 : 0;
-      onTick?.(el, q, len);
-
-      // 늘어난 기존 응답에는 재생성 버튼이 원래 붙어 있으므로 '안 늘어남'으로만 판정
-      if (target && len > 0 && !grow?.hit && isDone(target)) return { ok: true, el: target, by: "reroll" };
-      // 탭이 안 보이면 크랙이 화면을 늦게 그린다. 원문 경로가 있으면 거기서 완료를 본다.
-      if (apiOn && document.hidden && el >= 2) return { ok: true, el: target, by: "hidden→원문" };
-      if (apiOn && !target && el >= 8) return { ok: true, el: null, by: "화면 대신 원문" };
-      if (target && len >= 20 && q >= cfg.settle) return { ok: true, el: target, by: "settle" };
-      if (el >= cfg.timeout) return { ok: false, el: target, by: "timeout" };
-      await sleep(250);
+  function findChatRetryButton() {
+    for (const b of document.querySelectorAll("button")) {
+      if (b.closest("#" + PANEL_ID) || !visible(b) || b.disabled) continue;
+      if (b.closest('nav,aside,header,[role="dialog"],[data-crack-ui-bottom-model-group]')) continue;
+      const t = cleanText(b), lab = (b.getAttribute("aria-label") || "").trim();
+      if (/^(다시\s*시도|재시도|다시\s*요청)$/.test(t) || /^(다시\s*시도|재시도)$/.test(lab)) return b;
     }
-    return { ok: false, el: target, by: "abort" };
+    return null;
   }
 
   // 화면 본문의 한 조각으로 원문 메시지를 특정한다.
   // 배열 순서 가정에 의존하지 않고, 내용이 실제로 맞는 것만 채택한다.
   const squash = t => stripMd(t).replace(/\s+/g, "");
   function pickRaw(msgs, domText) {
-    const probe = squash(domText).slice(40, 110);
-    if (probe.length >= 20)
+    const clean = squash(domText);
+    const probes = [clean.slice(40, 110), clean.slice(0, 60)].filter(p => p.length >= 16);
+    for (const probe of probes) {
       for (let i = msgs.length - 1; i >= 0; i--) {
-        const c = msgs[i] && msgs[i].content;
-        if (c && squash(c).includes(probe)) return { msg: msgs[i], matched: true };
+        const m = msgs[i], c = m && m.content;
+        if (m && m.role !== "user" && c && squash(c).includes(probe)) return { msg: m, matched: true };
       }
-    for (let i = msgs.length - 1; i >= 0; i--)
-      if (msgs[i] && msgs[i].role !== "user" && (msgs[i].content || "").length > 20)
-        return { msg: msgs[i], matched: false };
+    }
     return { msg: null, matched: false };
   }
 
@@ -692,25 +889,35 @@
     const mixed = mode === "섞기";
     if (mixed) mode = MIX[Math.floor(Math.random() * MIX.length)];
     let text = mode ? "" : resolveText(raw);
+
+    // 이전 턴 스트리밍 마무리가 덜 끝났으면 잠깐 기다린다.
+    const preWait = Date.now();
+    while (isGenerating() && Date.now() - preWait < 8000 && !abort && state === "running") await sleep(250);
+
     const editor = getEditor();
     if (!editor) return { ok: false, error: "입력칸 못 찾음" };
 
+    if (!apiOn) { try { await connectRoom(); } catch (_) {} }
+
     const before = groupIds(), t0 = Date.now();
-    const remember = t => { sentHist.unshift(stripMd(t)); sentHist = sentHist.slice(0, 6); };
+    const remember = t => { if (!t) return; sentHist.unshift(stripMd(t)); sentHist = sentHist.slice(0, 6); };
 
     if (!mode) remember(text);
 
-    // 보내기 전, 이미 존재하는 메시지 id 를 전부 기억한다.
-    // 새 응답 = 이 집합에 없던 assistant 메시지. 화면 조각 매칭보다 확실하다.
-    // [이어서] 는 기존 응답이 늘어날 수도 있으므로 길이도 같이 기억한다.
-    let priorIds = new Set();
-    const priorLen = new Map(), priorText = new Map();
+    // 보내기 전 최근 메시지 id 를 기억한다 (전체 대화 대신 최신 40개만 가볍게 조회).
+    const trackedRoomId = chatroomId;
+    const priorIds = new Set(), priorLen = new Map(), priorText = new Map();
+    let priorOk = false;
     if (apiOn) {
       try {
-        for (const m of await Api.allMessages()) {
-          const id = m._id || m.id || m.messageId;
-          priorIds.add(id); priorLen.set(id, (m.content || "").length); priorText.set(id, m.content || "");
+        for (const m of await Api.recentMessages(40)) {
+          const id = msgId(m);
+          if (!id) continue;
+          priorIds.add(id);
+          priorLen.set(id, (m.content || "").length);
+          priorText.set(id, m.content || "");
         }
+        priorOk = true;
       } catch (_) {}
     }
     let grow = null;
@@ -720,40 +927,40 @@
     }
 
     if (!isEmpty(editor)) {
-      editor.focus({ preventScroll: true });
-      document.execCommand("selectAll", false, null);
-      document.execCommand("delete", false, null);
+      clearEditor(editor);
       await sleep(120);
     }
     await waitVisible();
-    if (abort || state !== "running") return { ok: false, error: "정지됨" };
+    if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+
     let note = "", how = "", plainSend = !mode;
     if (mode === "추천") {
       const r = await useSuggestion(editor, n, mixed ? 25000 : 60000);
-      if (!r.ok && mixed && !abort) {
+      if (!r.ok && mixed && !abort && state === "running") {
         // 섞기에서는 추천답변이 안 되면 그 턴을 랜덤답변으로 넘긴다
-        if (!isEmpty(editor)) { editor.focus({ preventScroll: true }); document.execCommand("selectAll", false, null); document.execCommand("delete", false, null); }
+        if (!isEmpty(editor)) clearEditor(editor);
         const q = pickRandom();
         mode = "랜덤"; text = q.text; how = `추천 실패(${r.error}) → ${q.how}`; remember(text); plainSend = true;
-      } else if (!r.ok) return { ok: false, error: r.error };
+      } else if (!r.ok) return { ok: false, aborted: abort || state !== "running", error: r.error };
       else {
-      text = r.text;
-      remember(text);
-      how = r.how;
-      if (!r.autoSent) {
-        await typeDelay(text, n);
-        await waitVisible();
-        if (r.needInsert) {
-          setStatus(`${n + 1}턴 · 보내는 중`, "#7dd3fc");
-          if (!isEmpty(editor)) { editor.focus({ preventScroll: true }); document.execCommand("selectAll", false, null); document.execCommand("delete", false, null); }
-          if (!insertText(editor, text)) return { ok: false, error: "입력 실패 (추천)" };
+        text = r.text;
+        remember(text);
+        how = r.how;
+        if (!r.autoSent) {
+          await typeDelay(text, n);
+          await waitVisible();
+          if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+          if (r.needInsert) {
+            setStatus(`${n + 1}턴 · 보내는 중`, "#7dd3fc");
+            if (!isEmpty(editor)) clearEditor(editor);
+            if (!insertText(editor, text)) return { ok: false, error: "입력 실패 (추천)" };
+          }
+          await sleep(200);
+          const btn = await waitForSendButton(editor);
+          if (!btn || btn.disabled) return { ok: false, error: "전송 버튼 없음/비활성 (추천 후)" };
+          press(btn);
+          if (!(await confirmSent(editor, before, text))) return { ok: false, error: "보내기를 눌렀는데 안 나감 (추천)" };
         }
-        await sleep(200);
-        const btn = await waitForSendButton(editor);
-        if (!btn || btn.disabled) return { ok: false, error: "전송 버튼 없음/비활성 (추천 후)" };
-        btn.click();
-        if (!(await confirmSent(editor, before))) return { ok: false, error: "보내기를 눌렀는데 안 나감 (추천)" };
-      }
       }
     } else if (mode === "랜덤") {
       const r = pickRandom();
@@ -761,12 +968,15 @@
     } else if (mode === "재생성") {
       if (human.type) await pause(rnd(1, 3), `${n + 1}턴 · 재생성 누르는 중`, "#7dd3fc");
       await waitVisible();
+      if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
       const r = await useReroll(n);
       if (!r.ok) return { ok: false, error: r.error };
       text = "(재생성)"; how = r.how;
     } else if (mode === "이어서") {
       if (human.type) await pause(rnd(1, 3), `${n + 1}턴 · 이어서 생성 누르는 중`, "#7dd3fc");
-      const r = await useContinue(n);
+      if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+      const r = await useContinue(n, before);
+      if (r.aborted) return { ok: false, aborted: true, error: "정지됨" };
       if (r.ok) { text = "(이어서 생성)"; how = r.how; }
       else {
         const fb = cfg.cont === "off" ? null : (cfg.cont || cfg.blank);
@@ -774,6 +984,7 @@
         text = fb; how = "버튼 없음 → 침묵 입력"; remember(text); plainSend = true; grow = null;
       }
     }
+
     if (!plainSend) { /* 이미 전송됨 */ }
     else if (isShortcut(text)) {
       const { name, arg } = splitShortcut(text);
@@ -786,69 +997,205 @@
       setStatus(`${n + 1}턴 · 보내는 중`, "#7dd3fc");
       await typeDelay(text, n);
       await waitVisible();
+      if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
       if (!insertText(editor, text)) return { ok: false, error: "입력 실패" };
       await sleep(200);
       const btn = await waitForSendButton(editor);
       if (!btn || btn.disabled) return { ok: false, error: "전송 버튼 없음/비활성" };
-      btn.click();
-      if (!(await confirmSent(editor, before))) return { ok: false, error: "보내기를 눌렀는데 안 나감" };
+      press(btn);
+      if (!(await confirmSent(editor, before, text))) return { ok: false, error: "보내기를 눌렀는데 안 나감" };
     }
 
+    // ===================== 응답 대기 (화면 + 원문 통합) =====================
     setStatus(`${n + 1}턴 · 응답 기다리는 중`, "#c4b5fd");
-    const res = await waitForResponse(before, text, (e, q, l) => {
-      elapsedEl.textContent = Math.round(e); quietEl.textContent = q.toFixed(1); lenEl.textContent = l;
-    }, grow);
+    const waitStart = Date.now();
+    const NEED_STABLE = Math.max(3, cfg.settle) * 1000;
+    let target = null, domLastLen = -1, domLastGrow = Date.now(), domDone = false, domDoneBy = "", domDoneAt = 0;
+    let apiCand = null, apiLastLen = -1, apiLastGrow = Date.now(), lastApiPoll = 0, apiDone = false, apiBy = "";
+    let retriedInChat = false, reconnectedOnce = false;
+
+    const findApiCandidate = (msgs) => {
+      if (!msgs.length) return null;
+      // 새 대화 첫 턴에서 방 ID가 바뀐 경우, 마지막 user 메시지 이전(첫 인사말 등)은 제외한다.
+      let lastUserIdx = -1;
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        if (msgs[i]?.role === "user") { lastUserIdx = i; break; }
+      }
+      if ((chatroomId !== trackedRoomId || !priorOk) && lastUserIdx >= 0) {
+        for (let i = 0; i <= lastUserIdx; i++) {
+          const id = msgId(msgs[i]);
+          if (id) priorIds.add(id);
+        }
+      }
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i], id = msgId(m);
+        if (!m || m.role === "user") continue;
+        if (priorIds.has(id)) continue;
+        if (!priorOk && lastUserIdx < 0 && msgTs(m) && msgTs(m) < t0 - 5000) continue;
+        if (!m.parentTurnId && lastUserIdx >= 0 && i < lastUserIdx) continue;
+        if ((m.content || "").length < 1) continue;
+        return m;
+      }
+      if (mode === "재생성") {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i], id = msgId(m);
+          if (!m || m.role === "user" || !priorText.has(id)) continue;
+          if ((m.content || "").length >= 20 && m.content !== priorText.get(id)) return m;
+        }
+      }
+      if (mode === "이어서") {
+        for (let i = msgs.length - 1; i >= 0; i--) {
+          const m = msgs[i], id = msgId(m);
+          if (!m || m.role === "user" || !priorLen.has(id)) continue;
+          if ((m.content || "").length > priorLen.get(id) + 5) return m;
+        }
+      }
+      return null;
+    };
+
+    while (!abort && state === "running") {
+      const now = Date.now();
+      const el = (now - waitStart) / 1000;
+
+      // 1) 화면(DOM) 응답 추적 — 모델 첫 토큰이 8초 넘게 걸려도 절대 포기하지 않고 끝까지 본다.
+      if (!target) {
+        for (const g of document.querySelectorAll(SEL.group)) {
+          if (before.has(g.getAttribute("data-message-group-id"))) continue;
+          if (isEcho(bodyOf(g))) continue;
+          target = g; break;
+        }
+      }
+      if (!target && grow) {
+        const ge = (grow.id && document.querySelector(`[data-message-group-id="${CSS.escape(grow.id)}"]`)) || (grow.el.isConnected ? grow.el : null);
+        const b = ge ? bodyOf(ge) : "";
+        if (ge && (grow.changed ? (b.length >= 20 && b !== grow.text) : b.length > grow.from + 5)) { target = ge; grow.hit = true; }
+      }
+      if (target && !grow?.hit && isEcho(bodyOf(target))) { target = null; domLastLen = -1; }
+
+      let domLen = 0;
+      if (target) {
+        domLen = bodyOf(target).length;
+        if (domLen !== domLastLen) { domLastLen = domLen; domLastGrow = now; }
+      }
+      const domQuiet = target ? (now - domLastGrow) / 1000 : 0;
+      const genActive = isGenerating();
+
+      if (!domDone) {
+        if (target && domLen > 0 && !grow?.hit && isDone(target) && !genActive) {
+          domDone = true; domDoneBy = "reroll"; domDoneAt = now;
+        } else if (target && domLen >= 20 && domQuiet >= cfg.settle && !genActive) {
+          domDone = true; domDoneBy = "settle"; domDoneAt = now;
+        }
+      }
+
+      // 2) 크랙 채팅창 안에 '다시 시도' 오류 버튼이 떴다면 한 번 눌러 자동 복구한다.
+      if (!retriedInChat && el >= 6 && !target && !apiCand && !genActive && !document.hidden) {
+        const rb = findChatRetryButton();
+        if (rb) {
+          retriedInChat = true;
+          setStatus(`${n + 1}턴 · 크랙 생성 오류 재시도 중`, "#fbbf24");
+          press(rb);
+        }
+      }
+
+      // 3) 원문(API) 조회 — 화면이 끝났을 때, 탭이 가려졌을 때, 또는 12초 이상 화면 반응이 없을 때만 2~3초 간격으로 가볍게 확인한다.
+      const needApiPoll = apiOn && (
+        (domDone && now - lastApiPoll >= 1800) ||
+        (document.hidden && el >= 2 && now - lastApiPoll >= 2500) ||
+        (!target && el >= 12 && now - lastApiPoll >= 3000) ||
+        (apiCand && now - lastApiPoll >= 2000)
+      );
+      if (needApiPoll) {
+        lastApiPoll = now;
+        let msgs = [];
+        try {
+          msgs = await Api.recentMessages(30);
+        } catch (_) {
+          if (!reconnectedOnce && (domDone || el >= 20)) {
+            reconnectedOnce = true;
+            try { await connectRoom(); msgs = await Api.recentMessages(30); } catch (_) {}
+          }
+        }
+        if (msgs.length) {
+          let cand = findApiCandidate(msgs);
+          if (!cand && domDone && target && domLen >= 20) {
+            const picked = pickRaw(msgs, bodyOf(target));
+            if (picked.matched && picked.msg && (!priorIds.has(msgId(picked.msg)) || mode === "재생성" || mode === "이어서")) {
+              cand = picked.msg;
+            }
+          }
+          if (cand) {
+            apiCand = cand;
+            const L = (cand.content || "").length;
+            if (L !== apiLastLen) { apiLastLen = L; apiLastGrow = Date.now(); }
+          }
+        }
+      }
+
+      // 4) 경과 시간·정적 시간·글자 수를 매 틱 실시간으로 갱신한다 (카운터 멈춤 현상 방지).
+      const apiLen = apiCand ? (apiCand.content || "").length : 0;
+      const shownLen = Math.max(domLen, apiLen);
+      const quietSec = target
+        ? domQuiet
+        : (apiCand ? (Date.now() - apiLastGrow) / 1000 : 0);
+      elapsedEl.textContent = Math.round(el);
+      quietEl.textContent = quietSec.toFixed(1);
+      lenEl.textContent = shownLen;
+
+      // 5) 완료 판정
+      if (apiOn) {
+        const apiStableMs = apiCand ? (Date.now() - apiLastGrow) : 0;
+        if (apiCand && domDone && !genActive && apiLen >= Math.max(1, Math.floor(domLen * 0.8))) {
+          apiDone = true; apiBy = domDoneBy; break;
+        }
+        if (apiCand && !genActive && apiStableMs >= NEED_STABLE) {
+          apiDone = true; apiBy = document.hidden ? "hidden→원문" : (domDoneBy || "API안정"); break;
+        }
+        if (apiCand && document.hidden && apiStableMs >= Math.max(4000, NEED_STABLE)) {
+          apiDone = true; apiBy = "hidden→원문"; break;
+        }
+        // 화면에는 새 응답이 분명히 완성됐는데 API만 15초 넘게 못 읽는 경우 → 멈추지 않고 화면 본문으로 기록하고 계속 진행!
+        if (domDone && !apiCand && Date.now() - domDoneAt >= 15000) {
+          break;
+        }
+      } else if (domDone) {
+        break;
+      }
+
+      // 생성 중도 아니고 새 응답 흔적도 전혀 없이 90초가 지났다면 4분 끝까지 멍하니 기다리지 않고 바로 재시도로 넘긴다.
+      if (!target && !apiCand && !genActive && !document.hidden && el >= Math.min(cfg.timeout, 90)) {
+        return { ok: false, error: Api.lastError ? `응답 미수신 (${Api.lastError})` : "새 응답이 생성되지 않았어요" };
+      }
+      if (el >= cfg.timeout) break;
+      await sleep(300);
+    }
+
+    if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+
     if (grow?.hit) how += mode === "재생성" ? " · 같은 자리에서 바뀜" : " · 기존 응답에 이어 붙음";
     if (mixed) how = "섞기 · " + how;
 
-    const rendered = res.el ? bodyOf(res.el) : "";
-    let source = "DOM", content = rendered, matched = "", note2 = "";
+    const rendered = target ? bodyOf(target) : "";
+    let source = "DOM", content = rendered, matched = "", note2 = "", doneBy = domDoneBy || apiBy || "timeout";
 
-    if (apiOn) {
-      // 새 assistant 메시지가 뜨고, 그 길이가 안정될 때까지 폴링한다.
-      // 이어서 생성으로 응답이 여러 조각에 나뉘어도 길이가 계속 늘면 계속 기다린다.
-      const startWait = Date.now();
-      let newMsg = null, lastLen = -1, lastGrow = Date.now();
-      const NEED_STABLE = Math.max(3, cfg.settle) * 1000;  // 이 시간만큼 안 늘면 완성
-      while (Date.now() - startWait < cfg.timeout * 1000 && !abort) {
-        let msgs = [];
-        try { msgs = await Api.allMessages(); } catch (_) {}
-        // priorIds 에 없던 assistant 메시지 중 가장 뒤(최신)
-        let cand = null;
-        for (let i = msgs.length - 1; i >= 0; i--) {
-          const m = msgs[i], id = m && (m._id || m.id || m.messageId);
-          if (!m || m.role === "user") continue;
-          if (priorIds.has(id)) continue;
-          if ((m.content || "").length < 1) continue;
-          cand = m; break;
-        }
-        if (!cand && mode === "재생성")
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const m = msgs[i], id = m && (m._id || m.id || m.messageId);
-            if (!m || m.role === "user" || !priorText.has(id)) continue;
-            if ((m.content || "").length >= 20 && m.content !== priorText.get(id)) { cand = m; break; }
-          }
-        if (!cand && mode === "이어서")
-          for (let i = msgs.length - 1; i >= 0; i--) {
-            const m = msgs[i], id = m && (m._id || m.id || m.messageId);
-            if (!m || m.role === "user" || !priorLen.has(id)) continue;
-            if ((m.content || "").length > priorLen.get(id) + 5) { cand = m; break; }
-          }
-        if (cand) {
-          newMsg = cand;
-          const L = cand.content.length;
-          if (L !== lastLen) { lastLen = L; lastGrow = Date.now(); }
-          else if (Date.now() - lastGrow >= NEED_STABLE) break;   // 길이 안정 = 완성
-        }
-        await sleep(700);
-      }
-      if (newMsg) {
-        content = newMsg.content; source = "API"; matched = "O";
-      } else {
-        // 새 메시지를 끝내 못 찾음 → 절대 이전 응답으로 대체하지 않는다
-        source = "API(신규없음)"; matched = "X"; content = rendered;
-        note2 = "새 응답 미검출";
-      }
+    if (apiCand && (apiCand.content || "").length > 0) {
+      content = apiCand.content;
+      source = "API";
+      matched = "O";
+      doneBy = apiBy || domDoneBy || (apiDone ? "API안정" : "timeout");
+    } else if (target && rendered.length > 0) {
+      // target은 before에 없던 새 메시지(또는 실제 길이가 늘어난 grow)이므로 이전 턴 오염 없이 안전하게 기록 가능
+      content = rendered;
+      source = apiOn ? "DOM(원문지연)" : "DOM";
+      matched = apiOn ? "DOM" : "";
+      if (apiOn) note2 = Api.lastError ? `원문 조회 실패(${Api.lastError})→화면 기록` : "원문 미검출→화면 기록";
+      doneBy = domDoneBy || "timeout";
+    } else {
+      // 화면에도 API에도 새 응답이 없다 → 기록 오염 방지를 위해 빈 줄을 기록하지 않고 해당 턴 자동 재시도로 넘긴다.
+      return {
+        ok: false,
+        error: Api.lastError ? `새 응답 미수신 (${Api.lastError})` : "새 응답이 오지 않았어요"
+      };
     }
 
     const hud = parseHud(content);
@@ -858,8 +1205,8 @@
       seconds: Math.round((Date.now() - t0) / 10) / 100,
       출처: source, 본문일치: matched, HUD: hud.있음, 칸수: hud.칸수,
       장면전환: /(^|\n)\s*---\s*(\n|$)/.test(content) ? "O" : "",
-      이미지: (res.el?.querySelectorAll("img").length || 0),
-      길이: content.length, 완료판정: res.by, 오류: [note, note2].filter(Boolean).join(" · "),
+      이미지: (target?.querySelectorAll("img").length || (content.match(/\{\{img::/g) || []).length || 0),
+      길이: content.length, 완료판정: doneBy, 오류: [note, note2].filter(Boolean).join(" · "),
       응답: content, hudRaw: hud.raw || "", 입력방식: how
     };
 
@@ -875,7 +1222,7 @@
       rec[g.name] = m ? (m[1] ?? m[0]).slice(0, 60) : "";
     }
     // 응답 앞 N줄
-    const hl = (rendered || content).split("\n").map(s => s.trim()).filter(Boolean);
+    const hl = (rendered || content).split("\n").map(s => s.trim()).filter(s => s && !s.startsWith("[//]:"));
     headCols().forEach((name, k) => { rec[name] = (hl[k] || "").slice(0, 50); });
     // 감시 단어
     for (const w of cfg.watch) rec[w] = content.includes(w) ? "O" : "";
@@ -892,7 +1239,7 @@
   const leftText = s => s >= 90 ? `${Math.ceil(s / 60)}분` : `${Math.ceil(s)}초`;
   async function pause(sec, label, tone) {
     const until = Date.now() + sec * 1000;
-    while (Date.now() < until && state === "running") {
+    while (Date.now() < until && state === "running" && !abort) {
       const left = (until - Date.now()) / 1000;
       elapsedEl.textContent = Math.ceil(left);
       if (label) setStatus(`${label} · ${leftText(left)} 남았어요`, tone || "#94a3b8");
@@ -917,65 +1264,85 @@
 
   // ===================== 멈추는 기준 =====================
   // 턴 · 금액 은 턴 수가 정해지고, 시간 · 무제한 은 턴을 하나씩 늘려 가며 돈다.
-  let openEnded = false, limitMs = 0, runStartAt = 0;
+  let openEnded = false, limitMs = 0, runStartAt = 0, pausedAt = 0, runSeq = 0;
 
   async function loop() {
-    while (state === "running" && (idx < turns.length || openEnded)) {
-      if (openEnded) {
-        if (limitMs && Date.now() - runStartAt >= limitMs) break;      // 시간 다 됨
-        if (idx >= turns.length) turns.push({ text: turns[0]?.text || freeMode });
-      }
-      await waitVisible();
-      if (state !== "running") break;
-      const tStart = Date.now(); curTurnStart = tStart;
-      const r = await runTurn(idx);
-      if (!r.ok) {
-        fails++;
-        log.push({ turn: idx + 1, sent: resolveText(turns[idx].text), sentAt: nowStr(), 오류: r.error, 응답: "" });
-        setStatus(`${idx + 1}턴 실패 · ${r.error}`, "#f87171");
-        if (fails >= 3) { state = "error"; setStatus("3턴 연속 실패해서 멈췄어요", "#f87171"); renderTabs(); renderControls(); return; }
-        idx++; await sleep(2000); durs.push(Date.now() - tStart); renderProgress(); continue;
-      }
-      // 원문 경로가 켜져 있는데 새 응답을 못 잡았다 = 로그가 오염됐다 → 즉시 정지
-      if (apiOn && r.본문일치 === "X") {
-        log.push(r); renderProgress();
-        state = "error";
-        setStatus(`${r.turn}턴: 새 응답을 못 찾아 멈췄어요 (기록 오염 방지)`, "#f87171");
-        renderTabs(); renderControls();
-        return;
-      }
-      fails = 0; log.push(r); idx++; renderProgress();
+    const mySeq = ++runSeq;
+    const active = () => state === "running" && !abort && mySeq === runSeq;
+    try {
+      while (active() && (idx < turns.length || openEnded)) {
+        if (openEnded) {
+          if (limitMs && Date.now() - runStartAt >= limitMs) break;      // 시간 다 됨
+          if (idx >= turns.length) turns.push({ text: turns[0]?.text || freeMode });
+        }
+        await waitVisible();
+        if (!active()) break;
+        const tStart = Date.now(); curTurnStart = tStart;
+        let r;
+        try {
+          r = await runTurn(idx);
+        } catch (err) {
+          r = { ok: false, error: String(err?.message || err || "실행 오류").slice(0, 60) };
+        }
+        if (!active() || r?.aborted) break;
 
-      const axes = hudCols().map(c => r[c]).filter(v => v !== "" && v != null).slice(0, 5).join("·");
-      const hits = cfg.watch.filter(w => r[w]).join(" ");
-      const flags = [
-        cfg.hud.length && r.HUD === "X" && "HUD없음",
-        cfg.hud.length && r.칸수 && r.칸수 !== cfg.hud.length && `칸${r.칸수}`,
-        r.장면전환 && "---", r.완료판정 === "timeout" && "TIMEOUT"
-      ].filter(Boolean).join(" ");
-      setStatus(`${r.turn}턴 끝 ${axes} ${hits} ${flags}`.replace(/\s+/g, " ").trim(),
-        ((cfg.hud.length && r.HUD === "X") || r.완료판정 === "timeout") ? "#fbbf24" : "#86efac");
+        if (!r.ok) {
+          fails++;
+          if (fails >= 3) {
+            pausedAt = Date.now();
+            log.push({ turn: idx + 1, sent: resolveText(turns[idx]?.text || ""), sentAt: nowStr(), 오류: r.error, 응답: "" });
+            state = "error";
+            setStatus(`${idx + 1}턴 3회 연속 실패 (${r.error}) · 「이어서 하기」로 계속할 수 있어요`, "#f87171");
+            renderTabs(); renderProgress(); renderControls();
+            return;
+          }
+          // 같은 턴을 방 재확인 후 자동 재시도한다 (새로고침이나 수동 재시작 불필요).
+          const retrySec = 3 * fails;
+          await pause(retrySec, `${idx + 1}턴 실패(${r.error}) · ${fails}/3 자동 재시도`, "#fbbf24");
+          if (!active()) break;
+          try { await connectRoom(); } catch (_) {}
+          continue;
+        }
 
-      if (!openEnded && idx >= turns.length) { durs.push(Date.now() - tStart); break; }
-      if (openEnded && limitMs && Date.now() - runStartAt >= limitMs) { durs.push(Date.now() - tStart); break; }
+        fails = 0; log.push(r); idx++; renderProgress();
 
-      // 다음 턴까지: 기본 간격 + 읽는 시간 (+ 가끔 딴짓)
-      let wait = cfg.gapMax != null ? rnd(cfg.gap, cfg.gapMax) : cfg.gap;
-      wait += (r.길이 || 0) / 1000 * (human.read ? rnd(10, 20) : (cfg.read || 0));
-      let label = "";
-      if (human.idle && Math.random() < 0.1) { wait += rnd(30, 120); label = "잠깐 딴짓하는 중"; }
-      await pause(wait, label);
-      // 중간중간 쉬기
-      if (human.rest && state === "running" && ++sinceRest >= nextRest) {
-        await pause(rnd(180, 480), "쉬는 중", "#fbbf24");
-        sinceRest = 0; nextRest = randInt(15, 25);
+        const axes = hudCols().map(c => r[c]).filter(v => v !== "" && v != null).slice(0, 5).join("·");
+        const hits = cfg.watch.filter(w => r[w]).join(" ");
+        const flags = [
+          cfg.hud.length && r.HUD === "X" && "HUD없음",
+          cfg.hud.length && r.칸수 && r.칸수 !== cfg.hud.length && `칸${r.칸수}`,
+          r.장면전환 && "---", r.완료판정 === "timeout" && "TIMEOUT"
+        ].filter(Boolean).join(" ");
+        setStatus(`${r.turn}턴 끝 ${axes} ${hits} ${flags}`.replace(/\s+/g, " ").trim(),
+          ((cfg.hud.length && r.HUD === "X") || r.완료판정 === "timeout") ? "#fbbf24" : "#86efac");
+
+        if (!openEnded && idx >= turns.length) { durs.push(Date.now() - tStart); break; }
+        if (openEnded && limitMs && Date.now() - runStartAt >= limitMs) { durs.push(Date.now() - tStart); break; }
+
+        // 다음 턴까지: 기본 간격 + 읽는 시간 (+ 가끔 딴짓)
+        let wait = cfg.gapMax != null ? rnd(cfg.gap, cfg.gapMax) : cfg.gap;
+        wait += (r.길이 || 0) / 1000 * (human.read ? rnd(10, 20) : (cfg.read || 0));
+        let label = "";
+        if (human.idle && Math.random() < 0.1) { wait += rnd(30, 120); label = "잠깐 딴짓하는 중"; }
+        await pause(wait, label);
+        // 중간중간 쉬기
+        if (human.rest && active() && ++sinceRest >= nextRest) {
+          await pause(rnd(180, 480), "쉬는 중", "#fbbf24");
+          sinceRest = 0; nextRest = randInt(15, 25);
+        }
+        if (active()) durs.push(Date.now() - tStart);
+        renderEta();
       }
-      if (state === "running") durs.push(Date.now() - tStart);
-      renderEta();
-    }
-    if (state === "running") {
-      state = "done";
-      setStatus(openEnded && limitMs ? `정한 시간이 돼서 멈췄어요 · ${idx}턴` : `${idx}턴을 모두 끝냈어요`, "#86efac");
+      if (active()) {
+        state = "done";
+        setStatus(openEnded && limitMs ? `정한 시간이 돼서 멈췄어요 · ${idx}턴` : `${idx}턴을 모두 끝냈어요`, "#86efac");
+        renderTabs(); renderControls(); renderProgress();
+      }
+    } catch (fatal) {
+      if (mySeq !== runSeq) return;
+      pausedAt = Date.now();
+      state = "error";
+      setStatus(`오류로 잠시 멈췄어요 (${String(fatal?.message || fatal).slice(0, 40)}) · 「이어서 하기」를 눌러 주세요`, "#f87171");
       renderTabs(); renderControls(); renderProgress();
     }
   }
@@ -1461,7 +1828,10 @@
     const end = new Date(Date.now() + ms);
     etaEl.innerHTML = `<b>${fmtLeft(ms)}</b> 남았어요<br>${pad2(end.getHours())}:${pad2(end.getMinutes())}쯤 끝나요`;
   }
-  setInterval(() => { renderEta(); renderSub(); keepAwake(); }, 1000);
+  const uiTimer = setInterval(() => {
+    if (!panel.isConnected || !chrome.runtime?.id) { clearInterval(uiTimer); return; }
+    renderEta(); renderSub(); keepAwake();
+  }, 1000);
   // 진행 중일 때만 탭을 '안 재움'으로 잠근다 (배경 스크립트가 처리)
   let awake = false;
   function keepAwake() {
@@ -1525,27 +1895,54 @@
   }
   async function startRun() {
     if (tab === "free") prepareFree();
+    else { idx = 0; log = []; durs = []; sinceRest = 0; nextRest = randInt(15, 25); }
     if (!turns.length && !openEnded) return;
     setStatus("방을 확인하고 있어요", "#94a3b8");
     await connectRoom();
-    runStartAt = Date.now();
-    state = "running"; abort = false; renderTabs(); renderControls(); setStatus("진행 중이에요", "#86efac"); loop();
+    runStartAt = Date.now(); pausedAt = 0; fails = 0;
+    state = "running"; abort = false; renderTabs(); renderProgress(); renderControls(); setStatus("진행 중이에요", "#86efac"); loop();
+  }
+  async function resumeRun() {
+    if (pausedAt && runStartAt) { runStartAt += Date.now() - pausedAt; pausedAt = 0; }
+    fails = 0; abort = false;
+    setStatus("방을 다시 확인하고 이어서 진행해요", "#94a3b8");
+    await connectRoom();
+    // 직전 턴이 실패로 빈 줄 기록만 남기고 멈췄던 경우, 빈 실패 줄은 정리하고 그 턴부터 다시 돈다.
+    if (log.length && !log[log.length - 1]?.응답 && log[log.length - 1]?.turn === idx + 1) log.pop();
+    state = "running"; renderTabs(); renderProgress(); renderControls(); setStatus("진행 중이에요", "#86efac"); loop();
+  }
+  function resetRun() {
+    runSeq++; pausedAt = 0;
+    idx = 0; log = []; state = "idle"; fails = 0; durs = [];
+    if (tab === "free") prepareFree();
+    renderTabs(); renderProgress(); renderControls(); setStatus("대기 중이에요");
   }
   function renderControls() {
     controlsEl.innerHTML = ""; controls2El.innerHTML = "";
-    if (state === "idle" && (turns.length || (tab === "free" && openEnded))) controlsEl.appendChild(btn("시작", "primary", startRun));
-    else if (state === "running") {
-      controlsEl.appendChild(btn("일시정지", "", () => { state = "paused"; renderTabs(); renderControls(); setStatus("일시정지했어요", "#fbbf24"); renderEta(); }));
+    const canResume = (idx > 0 || log.length > 0) && (idx < turns.length || openEnded);
+    if (state === "idle" && (turns.length || (tab === "free" && openEnded))) {
+      if (canResume) {
+        controlsEl.appendChild(btn("이어서 하기", "primary", resumeRun, `${idx + 1}턴부터 이어서 진행해요`));
+        controlsEl.appendChild(btn("처음부터", "", startRun, "기록을 비우고 1턴부터 새로 시작해요"));
+      } else {
+        controlsEl.appendChild(btn("시작", "primary", startRun));
+      }
+    } else if (state === "running") {
+      controlsEl.appendChild(btn("일시정지", "", () => {
+        runSeq++; pausedAt = Date.now(); state = "paused";
+        renderTabs(); renderControls(); setStatus("일시정지했어요", "#fbbf24"); renderEta();
+      }));
       controlsEl.appendChild(btn("정지", "danger", stopAll));
     } else if (state === "paused") {
-      controlsEl.appendChild(btn("이어서 하기", "primary", () => { state = "running"; renderTabs(); renderControls(); setStatus("진행 중이에요", "#86efac"); loop(); }));
+      controlsEl.appendChild(btn("이어서 하기", "primary", resumeRun));
       controlsEl.appendChild(btn("정지", "danger", stopAll));
-    } else if ((state === "done" || state === "error") && (turns.length || openEnded)) {
-      controlsEl.appendChild(btn("처음부터", "primary", () => {
-        idx = 0; log = []; state = "idle"; fails = 0; durs = [];
-        if (tab === "free") prepareFree();
-        renderTabs(); renderProgress(); renderControls(); setStatus("대기 중이에요");
-      }));
+    } else if (state === "error" && (turns.length || openEnded)) {
+      if (idx < turns.length || openEnded) {
+        controlsEl.appendChild(btn("이어서 하기", "primary", resumeRun, "새로고침 없이 멈춘 턴부터 바로 이어서 진행해요"));
+      }
+      controlsEl.appendChild(btn("처음부터", idx < turns.length || openEnded ? "" : "primary", resetRun));
+    } else if (state === "done" && (turns.length || openEnded)) {
+      controlsEl.appendChild(btn("처음부터", "primary", resetRun));
     }
     if (log.length) {
       controls2El.appendChild(btn("CSV 저장", "", () => download(safeName() + ".csv", buildCsv(), "text/csv")));
@@ -1554,7 +1951,7 @@
     if (!busy())
       controls2El.appendChild(btn("이 방 대화 회수", "", harvestRoom, "이미 진행한 대화를 보내지 않고 기록으로만 뽑아요 (비용 없음)"));
   }
-  function stopAll() { state = "idle"; abort = true; renderTabs(); renderControls(); setStatus(`멈췄어요 · ${idx}턴 기록됨`, "#fca5a5"); renderEta(); }
+  function stopAll() { runSeq++; pausedAt = Date.now(); state = "idle"; abort = true; renderTabs(); renderControls(); setStatus(`멈췄어요 · ${idx}턴 기록됨`, "#fca5a5"); renderEta(); }
 
   // ---------- 테마 (자동 = 크랙 화면을 따라감) ----------
   const THEME_KEY = "crack_qa_theme", FOLD_KEY = "crack_qa_fold";
@@ -1746,10 +2143,10 @@
       const prev = chatroomId;
       chatroomId = await Api.resolveRoom();
       if (!chatroomId) throw new Error("채팅방 ID 못 찾음");
-      const all = await Api.allMessages();
+      const recent = await Api.recentMessages(30);
       apiOn = true;
       const moved = prev && prev !== chatroomId ? " · 방 바뀜" : "";
-      setConn(true, `방 …${String(chatroomId).slice(-6)} · 메시지 ${all.length}개${moved}`);
+      setConn(true, `방 …${String(chatroomId).slice(-6)} · 최근 ${recent.length}개 확인${moved}`);
       return true;
     } catch (e) {
       apiOn = false;
@@ -1760,10 +2157,14 @@
   connectRoom();
   // URL 이 바뀌면 (새 대화로 이동) 자동으로 다시 잡는다
   let lastHref = location.href;
-  setInterval(() => { if (location.href !== lastHref) { lastHref = location.href; connectRoom(); } }, 1000);
+  const hrefTimer = setInterval(() => {
+    if (!panel.isConnected || !chrome.runtime?.id) { clearInterval(hrefTimer); return; }
+    if (location.href !== lastHref) { lastHref = location.href; connectRoom(); }
+  }, 1000);
 
   let lastCancel = 0;
   function autoCancel() {
+    if (!panel.isConnected) return;
     const now = Date.now(); if (now - lastCancel < 500) return;
     for (const d of document.querySelectorAll('[role="dialog"][data-state="open"]')) {
       if (![...d.querySelectorAll("h1,h2,h3,p,div")].some(e => (e.textContent || "").trim() === "생성을 중단하시겠어요?")) continue;
@@ -1771,7 +2172,14 @@
       if (c && !c.disabled) { lastCancel = now; c.click(); return; }
     }
   }
-  new MutationObserver(autoCancel).observe(document.documentElement,
+  const cancelObs = new MutationObserver(() => {
+    if (!panel.isConnected) { cancelObs.disconnect(); return; }
+    autoCancel();
+  });
+  cancelObs.observe(document.documentElement,
     { childList: true, subtree: true, attributes: true, attributeFilter: ["data-state", "role"] });
-  setInterval(autoCancel, 400);
+  const cancelTimer = setInterval(() => {
+    if (!panel.isConnected || !chrome.runtime?.id) { clearInterval(cancelTimer); cancelObs.disconnect(); return; }
+    autoCancel();
+  }, 400);
 })();

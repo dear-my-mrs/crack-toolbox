@@ -121,6 +121,15 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
   chrome.windows.create({ tabId: sender.tab.id, type: "normal", width: 560, height: 860, focused: true }).catch(() => {});
 });
 
+// document.cookie에 중복 쿠키가 있거나 갱신 직후일 때 chrome.cookies에서 최신 access_token을 읽어 준다.
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (msg?.type !== "CRACK_QA_TOKEN") return;
+  getCrackAccessToken()
+    .then((token) => sendResponse({ ok: !!token, token: token || null }))
+    .catch(() => sendResponse({ ok: false, token: null }));
+  return true;
+});
+
 // ------------------------------------------------------------ ③ 팝업에서 도구 열기
 const CRACK = "https://crack.wrtn.ai/";
 const MY = "https://crack.wrtn.ai/my";
