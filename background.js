@@ -245,6 +245,58 @@ async function fetchMyStoriesFromApi() {
   return { ok: true, stories: out };
 }
 
+function parseApiStoryMeta(raw, fallbackId = "") {
+  if (!raw || typeof raw !== "object") return null;
+  const name = String(raw.name || raw.title || "").trim();
+  if (!name) return null;
+  let isAdult = null;
+  if (typeof raw.isAdult === "boolean") isAdult = raw.isAdult;
+  else if (typeof raw.adult === "boolean") isAdult = raw.adult;
+  else if (typeof raw.isSafety === "boolean") isAdult = !raw.isSafety;
+  else if (typeof raw.isSafe === "boolean") isAdult = !raw.isSafe;
+  else if (/\s*ˢᵃᶠᵉᵗʸ\s*$/u.test(name) || /\bsafety\s*$/i.test(name.normalize("NFKC"))) isAdult = false;
+  const info = raw.updateInfo || raw.update_info || {};
+  const simpleDescription = typeof raw.simpleDescription === "string"
+    ? raw.simpleDescription
+    : (typeof raw.simple_description === "string" ? raw.simple_description : (typeof raw.shortDescription === "string" ? raw.shortDescription : null));
+  return {
+    id: String(raw._id || raw.sourceId || raw.storyId || fallbackId || ""),
+    sourceId: String(raw.sourceId || raw._id || fallbackId || ""),
+    name,
+    isAdult,
+    simpleDescription,
+    version: Number(info.version ?? raw.version ?? 1) || 1,
+    releaseNote: String(info.releaseNote ?? info.release_note ?? raw.releaseNote ?? ""),
+    visibility: String(raw.visibility || ""),
+  };
+}
+
+async function fetchStoryMetaFromApi(storyId) {
+  const id = String(storyId || "").trim();
+  if (!id || id.startsWith("dom-")) return { ok: false, error: "유효하지 않은 작품 ID예요." };
+  const token = await getCrackAccessToken();
+  const headers = { Accept: "application/json", ...(token ? { Authorization: `Bearer ${token}` } : {}) };
+  const endpoints = [
+    `${CRACK_API}/stories/me/${encodeURIComponent(id)}`,
+    `${CRACK_API}/stories/${encodeURIComponent(id)}`,
+  ];
+  let lastStatus = 0;
+  for (const url of endpoints) {
+    try {
+      const res = await fetch(url, { headers, credentials: "omit", cache: "no-store" });
+      lastStatus = res.status;
+      if (res.status === 401) return { ok: false, login: true, error: "크랙 로그인이 필요해요." };
+      if (!res.ok) continue;
+      const json = await res.json().catch(() => null);
+      const d = (json && (json.data || json)) || null;
+      const raw = (d && (d.story || d.content || d)) || null;
+      const story = parseApiStoryMeta(raw, id);
+      if (story) return { ok: true, story };
+    } catch (_) {}
+  }
+  return { ok: false, error: lastStatus ? `작품 정보 응답 오류 (${lastStatus})` : "작품 정보를 불러오지 못했어요." };
+}
+
 async function ensureDearestIndex({ force = false } = {}) {
   const handle = await D.getRootHandle();
   const cached = (await chrome.storage.local.get(D.CACHE_KEY))[D.CACHE_KEY] || null;
@@ -279,7 +331,7 @@ async function openFolderPicker(autoClose = false) {
   return { ok: true };
 }
 
-const DEAREST_TYPES = ["DEAREST_OPEN_PICKER", "DEAREST_STATUS", "DEAREST_SCAN", "DEAREST_MATCH", "DEAREST_READ_FILES", "DEAREST_READ_COMMENT", "DEAREST_FETCH_MY_WORKS"];
+const DEAREST_TYPES = ["DEAREST_OPEN_PICKER", "DEAREST_STATUS", "DEAREST_SCAN", "DEAREST_MATCH", "DEAREST_READ_FILES", "DEAREST_READ_COMMENT", "DEAREST_FETCH_MY_WORKS", "CRACK_FETCH_STORY_META"];
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!DEAREST_TYPES.includes(msg?.type)) return;
   (async () => {
@@ -288,6 +340,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     if (msg.type === "DEAREST_FETCH_MY_WORKS") {
       return fetchMyStoriesFromApi();
+    }
+    if (msg.type === "CRACK_FETCH_STORY_META") {
+      return fetchStoryMetaFromApi(msg.storyId);
     }
     if (msg.type === "DEAREST_STATUS" || msg.type === "DEAREST_SCAN") {
       const res = await ensureDearestIndex({ force: msg.type === "DEAREST_SCAN" || !!msg.force });

@@ -201,14 +201,38 @@
     }
   }
 
+  function isChatPreviewElement(el) {
+    if (!(el instanceof Element)) return false;
+    if (el.matches(".__chat_input_textarea,.ProseMirror,.tiptap") || el.closest(".__chat_input_textarea,.ProseMirror,.tiptap")) return true;
+    const fieldset = document.querySelector("fieldset");
+    if (fieldset && !fieldset.contains(el)) {
+      let node = el;
+      for (let i = 0; node && i < 10; i++, node = node.parentElement) {
+        const txt = norm(node.textContent);
+        if (txt.startsWith("채팅 미리보기")) return true;
+      }
+    }
+    return false;
+  }
+
   function nearestFieldForLabel(labelText, selector, root = document, maxGap = 560) {
-    const labels = exactText(labelText, root);
+    const labels = exactText(labelText, root)
+      .filter((el) => !isChatPreviewElement(el))
+      .sort((a, b) => (a.closest("fieldset,[data-slot='field']") ? 0 : 1) - (b.closest("fieldset,[data-slot='field']") ? 0 : 1));
+    // 1순위: Shadcn 필드 래퍼([data-slot="field"]) 안의 직접 입력칸
+    for (const label of labels) {
+      const slot = label.closest("[data-slot='field']");
+      if (!slot) continue;
+      const inSlot = all(selector, slot).filter(visible).filter((el) => !isChatPreviewElement(el));
+      if (inSlot[0]) return inSlot[0];
+    }
     for (const label of labels) {
       const lr = label.getBoundingClientRect();
       let node = label.parentElement;
       for (let depth = 0; node && depth < 7; depth++, node = node.parentElement) {
         const candidates = all(selector, node)
           .filter(visible)
+          .filter((el) => !isChatPreviewElement(el))
           .filter((el) => {
             const r = el.getBoundingClientRect();
             return r.top >= lr.bottom - 8 && r.top <= lr.bottom + maxGap;
@@ -253,9 +277,11 @@
     "프로필": "profile",
     "스토리 설정": "detail",
     "시작 설정": "starting_set",
+    "이벤트 설정": "event",
     "스탯 설정": "stats",
     "미디어": "media",
     "키워드북": "keyword_book",
+    "위키": "wiki",
     "단축어": "slash_command",
     "엔딩 설정": "ending",
     "등록": "register",
@@ -865,11 +891,15 @@
       nearestFieldForLabel("시작 설정 이름", "input:not([type='file']):not([type='hidden'])");
     const nameFallback = nearestFieldForLabel("시작설정 이름", "[contenteditable='true']:not([aria-multiline='true'])") ||
       nearestFieldForLabel("시작 설정 이름", "[contenteditable='true']:not([aria-multiline='true'])");
+    const playGuideByPlaceholder = all("textarea")
+      .filter(visible)
+      .filter((el) => !isChatPreviewElement(el))
+      .find((el) => /가이드/.test(el.getAttribute("placeholder") || ""));
     return {
       prologue: nearestFieldForLabel("프롤로그", "textarea") || nearestFieldForLabel("프롤로그", "[contenteditable='true']"),
       name: nameInput || nameFallback,
       situation: nearestFieldForLabel("시작 상황", "textarea") || nearestFieldForLabel("시작 상황", "[contenteditable='true']"),
-      playGuide: nearestFieldForLabel("플레이 가이드", "textarea") || nearestFieldForLabel("플레이 가이드", "[contenteditable='true']"),
+      playGuide: playGuideByPlaceholder || nearestFieldForLabel("플레이 가이드", "textarea") || nearestFieldForLabel("플레이 가이드", "[contenteditable='true']"),
     };
   }
 
@@ -1132,11 +1162,15 @@
   }
 
   function storyMainField() {
-    const fields = all("textarea,[contenteditable='true']").filter(visible);
+    const fields = all("textarea,[contenteditable='true']").filter(visible).filter((el) => !isChatPreviewElement(el));
+    const byCustomLabel = nearestFieldForLabel("프롬프트", "textarea", document, 420);
+    if (byCustomLabel) return byCustomLabel;
+    const byLegacyLabel = nearestFieldForLabel("스토리 설정 및 정보", "textarea,[contenteditable='true']", document, 420);
+    if (byLegacyLabel) return byLegacyLabel;
     const byPlaceholder = fields.find((el) => /자동 생성 기능|프롬프트를 참고|초안을 작성/.test(el.getAttribute("placeholder") || ""));
     if (byPlaceholder) return byPlaceholder;
-    const byLabel = nearestFieldForLabel("스토리 설정 및 정보", "textarea,[contenteditable='true']", document, 420);
-    if (byLabel) return byLabel;
+    const byMaxLen = fields.find((el) => el instanceof HTMLTextAreaElement && Number(el.getAttribute("maxlength") || 0) >= 3000);
+    if (byMaxLen) return byMaxLen;
     const label = exactText("프롬프트 템플릿")[0];
     if (!label) return fields[0] || null;
     const lr = label.getBoundingClientRect();
@@ -1161,12 +1195,19 @@
   // ---------------------------------------- 고급 설정: 플레이 가이드 · 추천 답변
   // 추천 답변 칸: textarea[maxlength=200][placeholder="추천 답변 N"], 옆에 내용 없는 삭제(−) 버튼, 아래에 ‘추천 답변 추가’.
   function recommendationFields() {
-    const byPlaceholder = all("textarea").filter(visible).filter((el) => /^추천 답변/.test(el.getAttribute("placeholder") || ""));
+    const sel = "textarea,input:not([type='file']):not([type='hidden'])";
+    const byPlaceholder = all(sel)
+      .filter(visible)
+      .filter((el) => !isChatPreviewElement(el))
+      .filter((el) => /^추천 답변/.test(el.getAttribute("placeholder") || ""));
     if (byPlaceholder.length) return byPlaceholder;
-    const label = exactText("추천 답변")[0];
+    const label = exactText("추천 답변").find((el) => !isChatPreviewElement(el));
     if (!label) return [];
     const top = label.getBoundingClientRect().bottom;
-    return all("textarea[maxlength='200']").filter(visible).filter((el) => el.getBoundingClientRect().top > top);
+    return all("textarea[maxlength='200'],input[maxlength='200']")
+      .filter(visible)
+      .filter((el) => !isChatPreviewElement(el))
+      .filter((el) => el.getBoundingClientRect().top > top);
   }
 
   function recommendationAddButton() {
@@ -1176,7 +1217,7 @@
   function recommendationRemoveButton(field) {
     let node = field.parentElement;
     for (let depth = 0; node && depth < 3; depth++, node = node.parentElement) {
-      if (all("textarea", node).length > 1) return null;
+      if (all("textarea,input:not([type='file']):not([type='hidden'])", node).length > 1) return null;
       const button = all("button", node).filter(visible).find((el) => !norm(el.textContent));
       if (button) return button;
     }
@@ -2809,6 +2850,14 @@
 
   async function readStoryMeta() {
     const storyId = new URLSearchParams(location.search).get("storyId") || "";
+    if (storyId && globalThis.chrome?.runtime?.sendMessage) {
+      try {
+        const res = await chrome.runtime.sendMessage({ type: "CRACK_FETCH_STORY_META", storyId });
+        if (res?.ok && res.story?.name) {
+          return { name: res.story.name, isAdult: res.story.isAdult, id: res.story.id || storyId };
+        }
+      } catch (_) {}
+    }
     try {
       const nextScript = document.getElementById("__NEXT_DATA__");
       if (nextScript?.textContent) {

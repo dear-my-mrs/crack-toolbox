@@ -161,6 +161,18 @@
   async function readEditMeta() {
     const sid = editStoryId();
     if (!sid) return null;
+    // 1) 크랙 Next.js App Router 개편 대응: /stories/me/<id> API로 작품 메타 직접 조회
+    try {
+      const api = await sendBg({ type: 'CRACK_FETCH_STORY_META', storyId: sid });
+      if (api?.ok && api.story?.name) return api.story;
+    } catch (_) {}
+    // 2) 내 작품 목록 캐시/API에서 storyId 대조
+    try {
+      const mine = await fetchAllMyStories(false);
+      const hit = mine.find((s) => s.sourceId === sid || s.storyId === sid || s.id === sid);
+      if (hit?.name) return { name: hit.name, isAdult: hit.isAdult, id: sid };
+    } catch (_) {}
+    // 3) 구형 __NEXT_DATA__ 폴백
     try {
       const nd = document.getElementById('__NEXT_DATA__');
       if (nd?.textContent) {
@@ -169,35 +181,28 @@
         if (m && m.name && (!m.id || m.id === sid)) return m;
       }
     } catch (_) {}
+    // 4) 프로필 탭 이름 입력칸 DOM 폴백
     try {
-      const res = await fetch(location.pathname + location.search, { credentials: 'include', cache: 'no-store' });
-      if (res.ok) {
-        const html = await res.text();
-        const hit = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-        if (hit) {
-          const raw = JSON.parse(hit[1])?.props?.pageProps?.initialSavedRawDataInEditMode;
-          const m = parseRawMeta(raw);
-          if (m && m.name) return m;
-        }
+      const nameInput = document.querySelector('input[placeholder*="스토리의 이름"]');
+      const name = (nameInput?.value || '').trim();
+      if (name) {
+        const isAdult = (/\s*ˢᵃᶠᵉᵗʸ\s*$/u.test(name) || /\bsafety\s*$/i.test(name.normalize('NFKC'))) ? false : null;
+        return { name, isAdult, id: sid };
       }
     } catch (_) {}
     return null;
   }
 
-  // ---------- 작품 수정 화면 열기 (storyId 검증 후 바로 이동, 실패 시 ⋯ → 수정하기 폴백) ----------
+  // ---------- 작품 수정 화면 열기 (API로 storyId 검증 후 바로 이동, 실패 시 ⋯ → 수정하기 폴백) ----------
   async function verifyEditUrl(id) {
     if (!id || id.startsWith('dom-')) return null;
     const url = `/builder/story?storyId=${encodeURIComponent(id)}&type=edit`;
     try {
-      const res = await fetch(url, { credentials: 'include', cache: 'no-store' });
-      if (!res.ok) return null;
-      const html = await res.text();
-      const hit = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-      if (hit) {
-        const raw = JSON.parse(hit[1])?.props?.pageProps?.initialSavedRawDataInEditMode;
-        if (raw && typeof raw.name === 'string') return url;
-      }
+      const api = await sendBg({ type: 'CRACK_FETCH_STORY_META', storyId: id });
+      if (api?.ok && api.story?.name) return url;
     } catch (_) {}
+    // API가 일시적으로 막혔어도 24자리 ID 형식이면 바로 수정 화면으로 이동
+    if (/^[0-9a-f]{24}$/i.test(id)) return url;
     return null;
   }
 

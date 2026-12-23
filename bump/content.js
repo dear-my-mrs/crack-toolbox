@@ -62,6 +62,26 @@
   }
 
   async function fetchStory(id) {
+    // 1) 크랙 App Router 개편 대응: 백그라운드를 통해 /stories/me/<id> API에서 작품 정보 조회
+    if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.sendMessage) {
+      try {
+        const res = await chrome.runtime.sendMessage({ type: 'CRACK_FETCH_STORY_META', storyId: id });
+        if (res?.login) throw new Retryable('작품 정보를 불러오지 못했어요. 로그인 상태를 확인해 주세요.');
+        if (res?.ok && res.story && typeof res.story.simpleDescription === 'string') {
+          return {
+            version: res.story.version || 1,
+            note: res.story.releaseNote || '',
+            desc: res.story.simpleDescription || '',
+            name: res.story.name || '',
+            visibility: res.story.visibility || '',
+          };
+        }
+      } catch (e) {
+        if (e instanceof Retryable) throw e;
+      }
+    }
+
+    // 2) 구형 __NEXT_DATA__ 폴백
     let html;
     try {
       const res = await fetch(editUrl(id), { credentials: 'include', cache: 'no-store' });
@@ -72,7 +92,7 @@
     }
     const m = html.match(/<script id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
     let raw = null;
-    try { raw = JSON.parse(m[1]).props.pageProps.initialSavedRawDataInEditMode; } catch { /* 아래에서 처리 */ }
+    try { raw = m && JSON.parse(m[1]).props.pageProps.initialSavedRawDataInEditMode; } catch { /* 아래에서 처리 */ }
     if (!raw || typeof raw.simpleDescription !== 'string') {
       throw new Error('작품 정보를 읽지 못했어요. 크랙 화면 구조가 바뀌었을 수 있어요.');
     }
