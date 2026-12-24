@@ -1,6 +1,6 @@
-const KINDS = ["main", "start", "guide", "recs", "keyword", "shortcut", "media", "patchnote"];
-const OPTIONAL = ["guide", "recs", "media", "patchnote"]; // 있을 때만 줄을 보여 주는 항목
-const LABEL = { main: "스토리 설정", start: "시작 설정", guide: "플레이가이드", recs: "추천 답변", keyword: "키워드북", shortcut: "단축어", media: "미디어", patchnote: "패치노트" };
+const KINDS = ["main", "start", "guide", "recs", "event", "keyword", "shortcut", "media", "patchnote"];
+const OPTIONAL = ["guide", "recs", "event", "media", "patchnote"]; // 있을 때만 줄을 보여 주는 항목
+const LABEL = { main: "스토리 설정", start: "시작 설정", guide: "플레이가이드", recs: "추천 답변", event: "이벤트 설정", keyword: "키워드북", shortcut: "단축어", media: "미디어", patchnote: "패치노트" };
 const STORE_KEY = "crackTxtAutofill.v48.state";
 const P = CrackTxtParser;
 
@@ -176,6 +176,7 @@ function detectKindByName(filename) {
   if (/플레이\s*가이드|play[\s_-]*guide/.test(name)) return "guide";
   if (/추천\s*답변|recommend|[_\- ]recs?[._(]/.test(name)) return "recs";
   if (/패치\s*노트|patch[\s_-]*notes?|release[\s_-]*notes?|업데이트\s*노트/.test(name)) return "patchnote";
+  if (/이벤트|[_\-\s]events?[._(]/.test(name)) return "event";
   return KINDS.find((kind) =>
     name.includes(`_${kind}`) || name.includes(`-${kind}`) || name.includes(` ${kind}`) ||
     name.startsWith(`${kind}.`) || name.startsWith(`${kind}(`)

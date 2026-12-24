@@ -14,8 +14,8 @@
 
   const JOB_KEY = 'toolbox.dearestBatch';
   const PREFS_KEY = 'toolbox.dearestPrefs';
-  const ALL_KINDS = ['main', 'start', 'guide', 'recs', 'keyword', 'shortcut', 'patchnote'];
-  const KIND_LABEL = { main: 'main', start: 'start', guide: '가이드', recs: '추천', keyword: 'keyword', shortcut: 'shortcut', patchnote: '패치노트' };
+  const ALL_KINDS = ['main', 'start', 'guide', 'recs', 'event', 'keyword', 'shortcut', 'patchnote'];
+  const KIND_LABEL = { main: 'main', start: 'start', guide: '가이드', recs: '추천', event: 'event', keyword: 'keyword', shortcut: 'shortcut', patchnote: '패치노트' };
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -54,7 +54,13 @@
   async function clearJob() { if (cs) await cs.remove(JOB_KEY); }
   async function getPrefs() {
     const raw = cs ? (await cs.get(PREFS_KEY))[PREFS_KEY] : null;
-    return Object.assign({ kinds: [...ALL_KINDS], autoRunOnEdit: false, myMode: 'prompt' }, raw || {});
+    const base = Object.assign({ kinds: [...ALL_KINDS], autoRunOnEdit: false, myMode: 'prompt', eventKindAdded: true }, raw || {});
+    if (raw && !raw.eventKindAdded) {
+      if (!base.kinds.includes('event')) base.kinds = [...base.kinds, 'event'];
+      base.eventKindAdded = true;
+      if (cs) await cs.set({ [PREFS_KEY]: base });
+    }
+    return base;
   }
   async function setPrefs(patch) {
     const next = Object.assign(await getPrefs(), patch);

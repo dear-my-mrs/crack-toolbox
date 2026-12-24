@@ -4,7 +4,7 @@
     .replace(/\r\n?/g, "\n")
     .trim();
 
-  const EXPECTED = { main: 1, start: 3, media: 50, keyword: 20, shortcut: 20, guide: 3, recs: 3, patchnote: 2 };
+  const EXPECTED = { main: 1, start: 3, event: 100, media: 50, keyword: 20, shortcut: 20, guide: 3, recs: 3, patchnote: 2 };
 
   // ---------------------------------------------------------------- 공통 유틸
 
@@ -442,6 +442,141 @@
     return parseShortcutsDetailed(text).items;
   }
 
+  // ------------------------------------------------------------- 이벤트 파서
+  // ****** 구분선(또는 "1. 이벤트 이름" 번호 헤더)으로 블록을 나누고,
+  // 가려진 이벤트 / 재진입 가능 / 이벤트 연결 / 발생 조건 / 힌트 / 연출 / 미디어 설명 프롬프트 / 이벤트 프롬프트 필드를 읽습니다.
+  const EVENT_FIELD_LINE = /^[ \t]*[-*·•]?[ \t]*(?:\*\*)?(이벤트\s*이름|이름|가려진\s*이벤트|이벤트\s*재진입(?:\s*가능)?|재진입(?:\s*가능)?|이벤트\s*연결|선행\s*이벤트|발생\s*조건|힌트|연출|미디어\s*설명(?:\s*프롬프트)?|이벤트\s*프롬프트)(?:\*\*)?[ \t]*[:：][ \t]*(.*)$/i;
+
+  function classifyEventFieldKey(rawKey) {
+    const k = String(rawKey ?? "").replace(/\s+/g, "");
+    if (/^(?:이벤트)?이름$/i.test(k)) return "name";
+    if (/^가려진이벤트$/i.test(k)) return "hidden";
+    if (/^(?:이벤트)?재진입(?:가능)?$/i.test(k)) return "reenter";
+    if (/^(?:이벤트연결|선행이벤트)$/i.test(k)) return "parent";
+    if (/^발생조건$/i.test(k)) return "condition";
+    if (/^힌트$/i.test(k)) return "hint";
+    if (/^연출$/i.test(k)) return "scene";
+    if (/^미디어설명(?:프롬프트)?$/i.test(k)) return "mediaPrompt";
+    if (/^이벤트프롬프트$/i.test(k)) return "prompt";
+    return null;
+  }
+
+  function parseEventBool(raw) {
+    const v = String(raw ?? "").trim().toLowerCase();
+    return /^(?:on|true|yes|y|1|예|켜짐|켬|사용|활성|o)$/i.test(v);
+  }
+
+  function parseEventParent(raw) {
+    const v = tightName(String(raw ?? "").replace(/^\d{1,3}[.)]\s*/, ""));
+    if (!v || /^(?:없음|연결\s*안\s*함|선택\s*안\s*함|미연결|루트|none|null|-|x)$/i.test(v)) return "";
+    return v;
+  }
+
+  function splitEventBlocks(source) {
+    if (SHORTCUT_SEPARATOR.test(source)) {
+      return source.split(SHORTCUT_SEPARATOR_SPLIT).map((b) => b.trim()).filter(Boolean);
+    }
+    // 구분선이 없으면 "1. 이름" + 아래에 "발생 조건:" 줄이 오는 헤더를 기준으로 분리
+    const lines = source.split("\n");
+    const starts = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = stripBold(lines[i]).trim();
+      if (!line || EVENT_FIELD_LINE.test(line)) continue;
+      if (/^(?:[#>*\-–—•]+\s*)?(?:\[?\d{1,3}\]?[.):：]\s+|\d{1,3}\s+)\S/.test(line)) {
+        const lookahead = lines.slice(i + 1, i + 8).some((ln) => EVENT_FIELD_LINE.test(stripBold(ln)));
+        if (lookahead) starts.push(i);
+      }
+    }
+    if (!starts.length) return source.trim() ? [source.trim()] : [];
+    return starts.map((from, idx) => {
+      const to = idx + 1 < starts.length ? starts[idx + 1] : lines.length;
+      return lines.slice(from, to).join("\n").trim();
+    }).filter(Boolean);
+  }
+
+  function parseEventsDetailed(text) {
+    const source = clean(text);
+    const notes = [];
+    if (!source) return { items: [], notes: ["이벤트 파일이 비어 있습니다."] };
+
+    const blocks = splitEventBlocks(source);
+    const dropped = [];
+    const items = [];
+
+    for (const block of blocks) {
+      const lines = block.split("\n");
+      while (lines.length && !lines[0].trim()) lines.shift();
+      if (!lines.length) continue;
+
+      const fields = {
+        name: "",
+        hidden: false,
+        reenter: false,
+        parent: "",
+        condition: "",
+        hint: "",
+        scene: "",
+        mediaPrompt: "",
+        prompt: "",
+      };
+
+      const firstMatch = stripBold(lines[0]).match(EVENT_FIELD_LINE);
+      let startIdx = 0;
+      if (!firstMatch) {
+        fields.name = tightName(
+          stripBold(lines[0])
+            .replace(/^[ \t#*>\-–—•]+/, "")
+            .replace(/^(?:\[?\d{1,3}\]?[.):：][ \t]*|\d{1,3}[ \t]+)/, "")
+            .replace(/[ \t#*]+$/, "")
+        );
+        startIdx = 1;
+      }
+
+      let activeKey = null;
+      let buffer = [];
+      const flush = () => {
+        if (!activeKey) return;
+        const val = buffer.join("\n").trim();
+        if (activeKey === "name") fields.name = tightName(val.replace(/^\d{1,3}[.)]\s*/, ""));
+        else if (activeKey === "hidden") fields.hidden = parseEventBool(val);
+        else if (activeKey === "reenter") fields.reenter = parseEventBool(val);
+        else if (activeKey === "parent") fields.parent = parseEventParent(val);
+        else fields[activeKey] = val;
+        activeKey = null;
+        buffer = [];
+      };
+
+      for (let i = startIdx; i < lines.length; i++) {
+        const rawLine = lines[i];
+        const m = stripBold(rawLine).match(EVENT_FIELD_LINE);
+        const key = m ? classifyEventFieldKey(m[1]) : null;
+        if (key) {
+          flush();
+          activeKey = key;
+          if (m[2] !== undefined && m[2].trim() !== "") buffer.push(m[2]);
+        } else if (activeKey) {
+          buffer.push(rawLine);
+        }
+      }
+      flush();
+
+      if (!fields.name && !fields.condition && !fields.prompt) continue;
+      if (!fields.name || !fields.condition || !fields.hint || !fields.scene || !fields.prompt) {
+        dropped.push(fields.name || `항목 ${items.length + dropped.length + 1}`);
+      }
+      items.push(fields);
+    }
+
+    if (dropped.length) {
+      notes.push(`필수 칸(이름·발생 조건·힌트·연출·이벤트 프롬프트) 중 비어 있는 이벤트: ${dropped.slice(0, 6).join(", ")}${dropped.length > 6 ? " 외" : ""}`);
+    }
+    return { items, notes };
+  }
+
+  function parseEvents(text) {
+    return parseEventsDetailed(text).items;
+  }
+
   // ------------------------------------------------------------- 패치노트 파서
   // "## 세이프티 (S)" / "## 언세이프티 (US)" 또는 "## 여성향 세이프티 (S)" 등 구역별 본문(1. 2. 3. …)을 읽습니다.
   function classifyPatchLabel(label) {
@@ -566,6 +701,10 @@
       const { items, notes } = parseStartDetailed(text);
       return { count: items.length, expected: EXPECTED.start, notes, items };
     }
+    if (kind === "event") {
+      const { items, notes } = parseEventsDetailed(text);
+      return { count: items.length, expected: EXPECTED.event, notes, items };
+    }
     if (kind === "media") {
       const { items, notes } = parseNumberedDetailed(text, false, EXPECTED.media);
       return { count: items.length, expected: EXPECTED.media, notes, items };
@@ -595,11 +734,11 @@
 
   function validate(files = {}) {
     const has = (kind) => Object.prototype.hasOwnProperty.call(files, kind);
-    const kinds = ["main", "start", "guide", "recs", "media", "keyword", "shortcut", "patchnote"];
+    const kinds = ["main", "start", "guide", "recs", "event", "media", "keyword", "shortcut", "patchnote"];
     const selected = kinds.filter(has);
 
     const reports = {};
-    const parsed = { main: null, start: null, guide: null, recs: null, media: null, keyword: null, shortcut: null, patchnote: null };
+    const parsed = { main: null, start: null, guide: null, recs: null, event: null, media: null, keyword: null, shortcut: null, patchnote: null };
     for (const kind of selected) {
       reports[kind] = inspect(kind, files[kind]);
       parsed[kind] = reports[kind].items;
@@ -631,7 +770,7 @@
       else if (count > expected) fail(kind, `${kind}는 최대 ${expected}개인데 ${count}개가 인식됐습니다. 초과분은 넣을 자리가 없습니다.${tail}`, `정확히 ${expected}개여야 하는데 ${count}개로 읽혔어.`);
       else if (count < expected) {
         warnings.push(`${kind} ${count}/${expected} · 인식된 ${count}개만 입력합니다.${tail}`);
-        if (kind !== "guide" && kind !== "recs") issues.push({ kind, text: `${expected}개가 필요한데 ${count}개만 읽혔어. 빠진 항목까지 채워서 ${expected}개로 맞춰 줘.` });
+        if (kind !== "guide" && kind !== "recs" && kind !== "event") issues.push({ kind, text: `${expected}개가 필요한데 ${count}개만 읽혔어. 빠진 항목까지 채워서 ${expected}개로 맞춰 줘.` });
       }
       else if (notes.length) warnings.push(`${kind} ${count}/${expected}${tail}`);
     }
@@ -685,6 +824,38 @@
       if (item.description.length > 30) fail("shortcut", `단축어 ${index + 1}(${item.name}) 설명이 30자를 넘습니다. (${item.description.length}자)`);
       if (item.body.length > 400) fail("shortcut", `단축어 ${index + 1}(${item.name}) 프롬프트 본문이 400자를 넘습니다. (${item.body.length}자)`);
     });
+    if (parsed.event?.length) {
+      const seenNames = new Map();
+      let rootCount = 0;
+      parsed.event.forEach((item, index) => {
+        const label = `이벤트 ${index + 1}(${item.name || "이름 없음"})`;
+        if (!item.name) fail("event", `${label}: 이벤트 이름이 비어 있습니다.`);
+        else if (item.name.length > 20) fail("event", `${label}: 이벤트 이름이 20자를 넘습니다. (${item.name.length}자)`);
+        if (item.name) {
+          if (seenNames.has(item.name)) fail("event", `${label}: 이벤트 이름이 ${seenNames.get(item.name)}번과 중복됩니다.`);
+          else seenNames.set(item.name, index + 1);
+        }
+        if (!item.parent) rootCount += 1;
+        if (!item.condition) fail("event", `${label}: 발생 조건이 비어 있습니다.`);
+        else if (item.condition.length > 200) fail("event", `${label}: 발생 조건이 200자를 넘습니다. (${item.condition.length}자)`);
+        if (!item.hint) fail("event", `${label}: 힌트가 비어 있습니다.`);
+        else if (item.hint.length > 30) fail("event", `${label}: 힌트가 30자를 넘습니다. (${item.hint.length}자)`);
+        if (!item.scene) fail("event", `${label}: 연출이 비어 있습니다.`);
+        else if (item.scene.length > 1000) fail("event", `${label}: 연출이 1000자를 넘습니다. (${item.scene.length}자)`);
+        if (item.mediaPrompt && item.mediaPrompt.length > 1000) fail("event", `${label}: 미디어 설명 프롬프트가 1000자를 넘습니다. (${item.mediaPrompt.length}자)`);
+        if (!item.prompt) fail("event", `${label}: 이벤트 프롬프트가 비어 있습니다.`);
+        else if (item.prompt.length > 500) fail("event", `${label}: 이벤트 프롬프트가 500자를 넘습니다. (${item.prompt.length}자)`);
+      });
+      if (rootCount > 20) {
+        fail("event", `이전 이벤트가 연결되지 않은(루트) 이벤트는 최대 20개까지 가능한데 현재 ${rootCount}개입니다.`);
+      }
+      parsed.event.forEach((item, index) => {
+        if (!item.parent) return;
+        const label = `이벤트 ${index + 1}(${item.name})`;
+        if (item.parent === item.name) fail("event", `${label}: 자기 자신을 이벤트 연결 대상으로 지정할 수 없습니다.`);
+        else if (!seenNames.has(item.parent)) fail("event", `${label}: 이벤트 연결 대상 ‘${item.parent}’을(를) 목록에서 찾지 못했습니다.`);
+      });
+    }
 
     return { parsed, selected, errors, warnings, reports, issues };
   }
@@ -695,10 +866,11 @@
   // 구분 줄은 느슨하게 인식합니다: "### keyword", "📄 천사실격_keyword.txt", "**[main] 스토리 설정**",
   // "파일명: start.txt", "===== 키워드북 =====" 등.
 
-  const KINDS = ["main", "start", "media", "keyword", "shortcut"];
+  const KINDS = ["main", "start", "event", "media", "keyword", "shortcut"];
   const KIND_ALIASES = [
     ["main", /^(?:메인|스토리\s*설정|세계관)$/],
     ["start", /^(?:시작\s*설정|시작\s*상황|프롤로그)$/],
+    ["event", /^(?:이벤트(?:\s*설정)?)$/],
     ["media", /^(?:미디어)$/],
     ["keyword", /^(?:키워드\s*북|키워드)$/],
     ["shortcut", /^(?:단축어)$/],
@@ -714,7 +886,7 @@
     const decorated = strong || /\*\*|`|[\[【]|📄|📁|→/.test(raw);
 
     // "스토리 설정 (main)" 처럼 괄호 안에 종류가 있는 경우
-    const inParen = raw.match(/[（(]\s*(?:[^()（）\s]*[_\-])?(main|start|media|keyword|shortcut)(?:\.txt)?\s*[)）]/i);
+    const inParen = raw.match(/[（(]\s*(?:[^()（）\s]*[_\-])?(main|start|event|media|keyword|shortcut)(?:\.txt)?\s*[)）]/i);
     if (inParen && raw.replace(inParen[0], "").replace(/[=#*`\[\]【】\-\s:：]/g, "").length <= 12) {
       return inParen[1].toLowerCase();
     }
@@ -727,7 +899,7 @@
       .trim();
     const lower = core.toLowerCase();
 
-    const m = lower.match(/^(?:(\S{1,30})[_ ])?(main|start|media|keyword|shortcut)(?:\s+[가-힣 ]{1,12})?$/);
+    const m = lower.match(/^(?:(\S{1,30})[_ ])?(main|start|event|media|keyword|shortcut)(?:\s+[가-힣 ]{1,12})?$/);
     if (m) {
       const prefix = m[1] || "";
       if (/^\d+$/.test(prefix)) return null;          // "1 start" 같은 번호 제목은 제외
@@ -788,6 +960,8 @@
     if (!source) return null;
     const lines = source.split("\n");
     if (collectStartSections(source).some((item) => item.key === "prologue" || item.key === "situation")) return "start";
+    if (lines.some((line) => /^[ \t]*[-*·•]?[ \t]*(?:\*\*)?발생\s*조건(?:\*\*)?[ \t]*[:：]/i.test(line)) &&
+        lines.some((line) => /^[ \t]*[-*·•]?[ \t]*(?:\*\*)?이벤트\s*프롬프트(?:\*\*)?[ \t]*[:：]/i.test(line))) return "event";
     if (lines.filter((line) => /^[ \t]*[*＊]{4,}[ \t]*$/.test(line)).length >= 2) return "shortcut";
     if (lines.filter((line) => KEYWORD_LINE.test(stripBold(line))).length >= 2) return "keyword";
     if (/^[ \t]*##[ \t]*.*(?:세이프티|언세이프티|\(\s*u?s\s*\))/im.test(source) || /^[ \t]*#.*패치\s*노트/im.test(source)) return "patchnote";
@@ -800,6 +974,8 @@
     expectedCount: (kind) => EXPECTED[kind],
     parseStart,
     parseStartDetailed,
+    parseEvents,
+    parseEventsDetailed,
     parseNumbered,
     parseNumberedDetailed,
     parseShortcuts,

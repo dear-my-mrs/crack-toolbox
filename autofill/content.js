@@ -2827,6 +2827,589 @@
     }
   }
 
+  // ------------------------------------------------------- 이벤트 설정 자동 입력 (최대 100개 · 미연결 루트 ≤ 20개)
+  const EVENT_REQUIRED_LABELS = ["이벤트 이름", "발생 조건", "힌트", "연출", "이벤트 프롬프트"];
+
+  function isSwitchOn(sw) {
+    if (!sw) return false;
+    if (sw instanceof HTMLInputElement) return Boolean(sw.checked);
+    return sw.getAttribute("aria-checked") === "true" || sw.getAttribute("data-state") === "checked";
+  }
+
+  function eventExpandedCardRoots() {
+    const roots = [];
+    for (const label of exactText("이벤트 이름")) {
+      if (isChatPreviewElement(label)) continue;
+      let node = label.parentElement;
+      for (let depth = 0; node && depth < 13; depth++, node = node.parentElement) {
+        if (!(node instanceof HTMLElement) || node.closest("#crack-txt-autofill-overlay-v20")) continue;
+        if (!renderedWithoutViewport(node)) continue;
+        if (!EVENT_REQUIRED_LABELS.every((name) => exactText(name, node).length >= 1)) continue;
+        roots.push(node);
+        break;
+      }
+    }
+    return [...new Set(roots)]
+      .filter((r) => !roots.some((o) => o !== r && r.contains(o)))
+      .sort((a, b) => (a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  }
+
+  function eventMasterSwitch() {
+    const expanded = eventExpandedCardRoots();
+    const cardSwitches = new Set();
+    for (const c of expanded) {
+      for (const sw of all("button[role='switch'],input[type='checkbox']", c)) cardSwitches.add(sw);
+    }
+    for (const labelText of ["가려진 이벤트", "이벤트 재진입 가능"]) {
+      for (const lbl of exactText(labelText)) {
+        let p = lbl.parentElement;
+        for (let d = 0; p && d < 4; d++, p = p.parentElement) {
+          const sws = all("button[role='switch']", p);
+          if (sws.length === 1) cardSwitches.add(sws[0]);
+        }
+      }
+    }
+    const candidates = all("button[role='switch']")
+      .filter(visible)
+      .filter((sw) => !isChatPreviewElement(sw) && !cardSwitches.has(sw) && !sw.closest("#crack-txt-autofill-overlay-v20"));
+    const heading = exactText("이벤트 설정").find((el) => !el.closest("a[href],[role='tab']") && el.getBoundingClientRect().top > 40) ||
+      textContaining("오른쪽 토글로 켜고 끌 수 있어요")[0] || null;
+    if (heading) {
+      const hr = heading.getBoundingClientRect();
+      const near = candidates
+        .map((sw) => ({ sw, dy: Math.abs(sw.getBoundingClientRect().top - hr.top) }))
+        .filter(({ dy }) => dy <= 140)
+        .sort((a, b) => a.dy - b.dy);
+      if (near[0]) return near[0].sw;
+    }
+    return candidates.sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0] || null;
+  }
+
+  async function ensureEventMasterSwitchOn(ui) {
+    const sw = eventMasterSwitch();
+    if (!sw) return;
+    if (isSwitchOn(sw)) return;
+    currentStage = "이벤트 설정 토글 켜기";
+    let clicked = false;
+    if (sw instanceof HTMLButtonElement) clicked = await directMainButtonClick(sw);
+    if (!clicked) await click(sw, 180);
+    await sleep(160);
+    // 확인 모달이 뜨는 경우 자동 확인
+    const dlg = visibleDialogs()[0];
+    if (dlg) {
+      const okBtn = all("button", dlg).filter(visible).find((b) => /^(확인|켜기|적용|계속)$/.test(norm(b.textContent)));
+      if (okBtn) {
+        if (!(await directMainButtonClick(okBtn))) await click(okBtn, 180);
+      }
+    }
+    const turnedOn = await waitFor(() => {
+      const cur = eventMasterSwitch();
+      return cur && isSwitchOn(cur) ? true : null;
+    }, 3500, 80);
+    if (!turnedOn) throw new Error("상단 ‘이벤트 설정’ 토글을 켜지 못했습니다. 수동으로 토글을 켠 뒤 다시 실행해 주세요.");
+    ui.log("이벤트 설정: 상단 마스터 토글 ON 확인", "ok");
+    await sleep(220);
+  }
+
+  function eventCardEntries() {
+    const seenCards = new Set();
+    const entries = [];
+
+    const buildFromHeaderRow = (row, handle = null, cardHint = null) => {
+      const rr = row.getBoundingClientRect();
+      const rightButtons = all("button", row)
+        .filter((b) => b.isConnected && !b.closest("#crack-txt-autofill-overlay-v20"))
+        .filter((b) => b !== handle && (!handle || !handle.contains(b)))
+        .filter((b) => {
+          const br = b.getBoundingClientRect();
+          return rr.width > 0 ? br.left >= rr.left + rr.width * 0.45 : true;
+        })
+        .sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+      if (!rightButtons.length) return null;
+
+      let card = cardHint;
+      if (!card) {
+        let p = row.parentElement;
+        for (let d = 0; p && d < 6; d++, p = p.parentElement) {
+          if (!(p instanceof HTMLElement) || p.closest("#crack-txt-autofill-overlay-v20")) continue;
+          const handlesInP = keywordHandleNodes(p);
+          if (handlesInP.length > 1) break;
+          card = p;
+          if (EVENT_REQUIRED_LABELS.every((nm) => exactText(nm, p).length >= 1)) break;
+        }
+      }
+      card = card || row;
+      if (seenCards.has(card)) return null;
+
+      const trashBtn = rightButtons.find(isTrashButton) ||
+        rightButtons.find((b) => /삭제|휴지통|delete|trash/i.test(`${b.getAttribute("aria-label") || ""} ${b.title || ""}`)) || null;
+      const toggleBtn = rightButtons.length >= 2
+        ? rightButtons[rightButtons.length - 1]
+        : (rightButtons[0] !== trashBtn ? rightButtons[0] : null);
+      const moreBtn = rightButtons.find((b) => b !== toggleBtn && b !== trashBtn) || null;
+      const isExpanded = EVENT_REQUIRED_LABELS.every((nm) => exactText(nm, card).length >= 1);
+      const nameInput = isExpanded ? eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden'])") : null;
+      const title = (nameInput && norm(readValue(nameInput))) || keywordTitleFromRow(row, handle);
+
+      seenCards.add(card);
+      return { card, row, handle, title, rightButtons, moreBtn, trashBtn, toggleBtn, isExpanded };
+    };
+
+    for (const handle of keywordHandleNodes()) {
+      if (!handle.isConnected || isChatPreviewElement(handle) || handle.closest("#crack-txt-autofill-overlay-v20")) continue;
+      let row = handle.parentElement;
+      for (let depth = 0; row && depth < 6; depth++, row = row.parentElement) {
+        if (!(row instanceof HTMLElement) || !renderedWithoutViewport(row)) continue;
+        if (keywordHandleNodes(row).length !== 1) continue;
+        if (EVENT_REQUIRED_LABELS.some((nm) => exactText(nm, row).length >= 1)) break;
+        const iconBtns = all("button", row).filter((b) => b.isConnected && (b.querySelector("svg") || norm(b.textContent) === "⋯" || norm(b.textContent) === "..."));
+        if (iconBtns.length >= 1) {
+          const entry = buildFromHeaderRow(row, handle);
+          if (entry) entries.push(entry);
+          break;
+        }
+      }
+    }
+
+    // 폴백: 펼침 상태인 카드가 DnD 핸들 없이 렌더링된 경우
+    for (const expanded of eventExpandedCardRoots()) {
+      if ([...seenCards].some((c) => c === expanded || c.contains(expanded) || expanded.contains(c))) continue;
+      const nameLabel = exactText("이벤트 이름", expanded)[0];
+      const topLimit = nameLabel ? nameLabel.getBoundingClientRect().top : expanded.getBoundingClientRect().top + 110;
+      const headerRow = all("div", expanded)
+        .filter(visible)
+        .filter((d) => {
+          const r = d.getBoundingClientRect();
+          return r.bottom <= topLimit + 10 && r.height >= 28 && r.height <= 120 && all("button", d).length >= 1;
+        })
+        .sort((a, b) => a.getBoundingClientRect().top - b.getBoundingClientRect().top)[0] || expanded;
+      const entry = buildFromHeaderRow(headerRow, null, expanded);
+      if (entry) entries.push(entry);
+    }
+
+    return entries.sort((a, b) => (a.card.compareDocumentPosition(b.card) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
+  }
+
+  function eventFieldForLabel(card, labelText, selector) {
+    if (!card) return null;
+    const labels = exactText(labelText, card).filter((el) => !isChatPreviewElement(el));
+    for (const label of labels) {
+      const slot = label.closest("[data-slot='field']");
+      if (slot && card.contains(slot)) {
+        const inSlot = all(selector, slot).filter((el) => !el.closest("button,[role='button']") && !isChatPreviewElement(el));
+        if (inSlot[0]) return inSlot[0];
+      }
+    }
+    for (const label of labels) {
+      let section = label.parentElement;
+      for (let depth = 0; section && section !== card && depth < 7; depth++, section = section.parentElement) {
+        const otherLabels = EVENT_REQUIRED_LABELS.filter((nm) => nm !== labelText).some((nm) => exactText(nm, section).length > 0);
+        if (otherLabels) break;
+        const fields = all(selector, section)
+          .filter((el) => !el.closest("button,[role='button']") && !isChatPreviewElement(el))
+          .filter((el) => label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
+        if (fields[0]) return fields[0];
+      }
+    }
+    return nearestFieldForLabel(labelText, selector, card, 260);
+  }
+
+  function eventSwitchForLabel(card, labelText) {
+    const label = exactText(labelText, card)[0];
+    if (!label) return null;
+    let node = label.parentElement;
+    for (let depth = 0; node && node !== card && depth < 6; depth++, node = node.parentElement) {
+      const otherToggle = labelText === "가려진 이벤트" ? "이벤트 재진입 가능" : "가려진 이벤트";
+      if (exactText(otherToggle, node).length) break;
+      const switches = all("button[role='switch'],input[type='checkbox']", node).filter(visible);
+      if (switches.length === 1) return switches[0];
+    }
+    return null;
+  }
+
+  async function setEventSwitch(card, labelText, desired, itemLabel) {
+    const sw = eventSwitchForLabel(card, labelText);
+    if (!sw) throw new Error(`${itemLabel}: ‘${labelText}’ 스위치를 찾지 못했습니다.`);
+    if (isSwitchOn(sw) === desired) return;
+    sw.scrollIntoView({ block: "center", inline: "nearest" });
+    let clicked = false;
+    if (sw instanceof HTMLButtonElement) clicked = await directMainButtonClick(sw);
+    if (!clicked) await click(sw, 120);
+    const ok = await waitFor(() => {
+      const fresh = eventSwitchForLabel(card, labelText) || sw;
+      return isSwitchOn(fresh) === desired ? true : null;
+    }, 2200, 60);
+    if (!ok) {
+      await click(eventSwitchForLabel(card, labelText) || sw, 140);
+      const ok2 = await waitFor(() => isSwitchOn(eventSwitchForLabel(card, labelText) || sw) === desired ? true : null, 1800, 60);
+      if (!ok2) throw new Error(`${itemLabel}: ‘${labelText}’ 스위치를 ${desired ? "ON" : "OFF"}으로 바꾸지 못했습니다.`);
+    }
+  }
+
+  function eventLinkTrigger(card) {
+    const label = exactText("이벤트 연결", card)[0];
+    if (!label) return null;
+    let node = label.parentElement;
+    for (let depth = 0; node && node !== card && depth < 6; depth++, node = node.parentElement) {
+      if (exactText("발생 조건", node).length || exactText("힌트", node).length) break;
+      const btns = all("button,[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu']", node)
+        .filter(visible)
+        .filter((b) => {
+          const r = b.getBoundingClientRect();
+          // '?' 툴팁 아이콘 버튼 제외
+          return r.width >= 64 && r.height >= 26;
+        });
+      if (btns.length) return btns[btns.length - 1];
+    }
+    return null;
+  }
+
+  function isEventLinkUnsetText(txt) {
+    const t = norm(txt);
+    return !t || /^(?:이벤트\s*선택|선택\s*안\s*함|연결\s*안\s*함|없음|선택)$/i.test(t);
+  }
+
+  function findOpenEventLinkPopup(trigger) {
+    const ctrlId = trigger?.getAttribute?.("aria-controls");
+    if (ctrlId) {
+      const byId = document.getElementById(ctrlId);
+      if (byId && visible(byId)) return byId;
+    }
+    const popups = all("[role='listbox'],[role='menu'],[data-radix-popper-content-wrapper],[cmdk-list]")
+      .filter(visible)
+      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20"));
+    if (popups.length) return popups[popups.length - 1];
+    const dialogs = visibleDialogs();
+    return dialogs[dialogs.length - 1] || null;
+  }
+
+  function findEventOptionInPopup(popup, wantedName, wantUnlink = false) {
+    if (!popup) return null;
+    const wanted = norm(wantedName);
+    const items = all("[role='option'],[role='menuitem'],[cmdk-item],[data-radix-collection-item],button,li", popup)
+      .filter(visible);
+    if (wantUnlink) {
+      return items.find((el) => /^(?:선택\s*안\s*함|연결\s*안\s*함|없음|연결\s*해제|이벤트\s*선택)$/i.test(norm(el.textContent))) || null;
+    }
+    return items.find((el) => norm(el.textContent) === wanted) ||
+      items.find((el) => norm(el.textContent).replace(/^\d{1,3}[.)\s]+/, "") === wanted) ||
+      items.find((el) => norm(el.textContent).includes(wanted)) ||
+      null;
+  }
+
+  async function setEventParentLink(card, parentName, itemLabel) {
+    const trigger = eventLinkTrigger(card);
+    if (!trigger) {
+      if (!parentName) return;
+      throw new Error(`${itemLabel}: ‘이벤트 연결’ 선택 버튼을 찾지 못했습니다.`);
+    }
+    const curText = norm(trigger.textContent);
+    if (!parentName) {
+      if (isEventLinkUnsetText(curText)) return;
+      // 기존 카드 재사용 시 이전 연결 해제 시도
+      trigger.scrollIntoView({ block: "center", inline: "nearest" });
+      if (!(trigger instanceof HTMLButtonElement && await directMainButtonClick(trigger))) await click(trigger, 150);
+      const popup = await waitFor(() => findOpenEventLinkPopup(trigger), 2000, 70);
+      const noneOpt = findEventOptionInPopup(popup, "", true);
+      if (noneOpt) {
+        noneOpt.scrollIntoView({ block: "nearest" });
+        if (!(noneOpt instanceof HTMLButtonElement && await directMainButtonClick(noneOpt))) {
+          try { HTMLElement.prototype.click.call(noneOpt); } catch (_) { await click(noneOpt, 120); }
+        }
+        await sleep(120);
+      } else {
+        dispatchKeyDown(document.activeElement || document.body, "Escape");
+      }
+      return;
+    }
+
+    const wanted = norm(parentName);
+    if (curText === wanted || curText.replace(/^\d{1,3}[.)\s]+/, "") === wanted) return;
+
+    trigger.scrollIntoView({ block: "center", inline: "nearest" });
+    const openMethods = [
+      async () => trustedClickIfHittable(trigger),
+      async () => { if (trigger instanceof HTMLButtonElement) await directMainButtonClick(trigger); },
+      async () => { trigger.focus({ preventScroll: true }); dispatchKeyDown(trigger, "ArrowDown"); },
+      async () => { await click(trigger, 140); },
+    ];
+
+    let popup = null;
+    for (const openFn of openMethods) {
+      await openFn();
+      popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger), 1600, 60);
+      if (popup) break;
+    }
+    if (!popup) throw new Error(`${itemLabel}: ‘이벤트 연결’ 드롭다운 목록이 열리지 않았습니다.`);
+
+    // 검색 입력칸(cmdk/combobox)이 팝업 안에 있으면 이름 입력으로 필터링
+    const searchInput = all("input:not([type='hidden']):not([type='file'])", popup).find(visible);
+    if (searchInput) {
+      nativeSetValue(searchInput, wanted);
+      await sleep(120);
+    }
+
+    const opt = await waitFor(() => findEventOptionInPopup(findOpenEventLinkPopup(trigger) || popup, wanted, false), 2200, 70);
+    if (!opt) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      throw new Error(`${itemLabel}: 이벤트 연결 목록에서 선행 이벤트 ‘${wanted}’을(를) 찾지 못했습니다.`);
+    }
+
+    opt.scrollIntoView({ block: "nearest", inline: "nearest" });
+    await sleep(60);
+    let selected = false;
+    const hitErr = await trustedClickIfHittable(opt);
+    if (!hitErr) selected = true;
+    if (!selected && opt instanceof HTMLButtonElement) selected = await directMainButtonClick(opt);
+    if (!selected) {
+      try { HTMLElement.prototype.click.call(opt); selected = true; } catch (_) { await click(opt, 120); }
+    }
+
+    const linked = await waitFor(() => {
+      const t = eventLinkTrigger(card);
+      return t && norm(t.textContent).includes(wanted) ? true : null;
+    }, 2500, 70);
+
+    if (!linked) {
+      // 한 번 더 Enter/click 폴백
+      const popup2 = findOpenEventLinkPopup(trigger);
+      const opt2 = findEventOptionInPopup(popup2, wanted, false);
+      if (opt2) {
+        try { opt2.focus({ preventScroll: true }); await trustedEnter(); } catch (_) { try { HTMLElement.prototype.click.call(opt2); } catch (_) {} }
+      }
+      const linked2 = await waitFor(() => {
+        const t = eventLinkTrigger(card);
+        return t && norm(t.textContent).includes(wanted) ? true : null;
+      }, 2000, 70);
+      if (!linked2) {
+        dispatchKeyDown(document.activeElement || document.body, "Escape");
+        throw new Error(`${itemLabel}: 선행 이벤트 ‘${wanted}’ 선택이 화면에 반영되지 않았습니다.`);
+      }
+    }
+  }
+
+  async function deleteOneEventEntry(entry, label) {
+    if (entry.trashBtn?.isConnected) {
+      await deleteButtonDirectly(entry.trashBtn, label);
+      await confirmDeleteIfNeeded();
+      return true;
+    }
+    if (!entry.moreBtn?.isConnected) return false;
+    entry.moreBtn.scrollIntoView({ block: "center", inline: "nearest" });
+    let opened = false;
+    if (entry.moreBtn instanceof HTMLButtonElement) opened = await directMainButtonClick(entry.moreBtn);
+    if (!opened) await click(entry.moreBtn, 150);
+
+    const delItem = await waitFor(() => {
+      const menus = all("[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper]").filter(visible);
+      for (const m of menus) {
+        const hit = all("[role='menuitem'],[role='option'],button,div,span", m)
+          .filter(visible)
+          .find((el) => /^(?:이벤트\s*)?삭제(?:하기)?$/.test(norm(el.textContent)));
+        if (hit) return clickable(hit);
+      }
+      return null;
+    }, 2200, 70);
+
+    if (!delItem) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      return false;
+    }
+    if (!(delItem instanceof HTMLButtonElement && await directMainButtonClick(delItem))) {
+      try { HTMLElement.prototype.click.call(delItem); } catch (_) { await click(delItem, 150); }
+    }
+    await confirmDeleteIfNeeded();
+    return true;
+  }
+
+  async function clearExtraEventsKeepAtMostOne(ui) {
+    let entries = eventCardEntries();
+    if (entries.length <= 1) return entries.length;
+    ui.log(`기존 이벤트 ${entries.length}개 발견: 초기화 후 새로 입력합니다.`, "warn");
+
+    while (entries.length > 1) {
+      const before = entries.length;
+      currentStage = `기존 이벤트 정리 · ${before}개 남음`;
+      const last = entries[before - 1];
+      const tried = await deleteOneEventEntry(last, `기존 이벤트 ${before}`);
+      if (!tried) throw new Error(`기존 이벤트 ${before}번째 카드의 삭제 메뉴(⋯ → 삭제)를 찾지 못했습니다.`);
+      const reduced = await waitFor(() => {
+        const cur = eventCardEntries();
+        return cur.length < before ? cur : null;
+      }, 6000, 100);
+      if (!reduced) throw new Error(`기존 이벤트 삭제를 눌렀지만 카드 수가 ${before}개에서 줄지 않았습니다.`);
+      entries = reduced;
+      await sleep(160);
+      if (entries.length % 10 === 0 || entries.length <= 2) ui.log(`기존 이벤트 정리 중: ${entries.length}개 남음`, "ok");
+    }
+
+    // 마지막 1개도 삭제 가능한 구조면 0개까지 깔끔하게 비우고, 최소 1개 유지 구조면 1번 카드로 재사용합니다.
+    if (entries.length === 1) {
+      const deletedLast = await deleteOneEventEntry(entries[0], "기존 이벤트 1").catch(() => false);
+      if (deletedLast) {
+        const zeroed = await waitFor(() => eventCardEntries().length === 0 ? true : null, 2000, 80);
+        if (zeroed) return 0;
+      }
+    }
+    return eventCardEntries().length;
+  }
+
+  async function ensureEventEntryExpanded(index) {
+    let entries = eventCardEntries();
+    let entry = entries[index];
+    if (!entry) throw new Error(`이벤트 ${index + 1}번째 카드를 찾지 못했습니다.`);
+    if (entry.isExpanded) return entry.card;
+
+    if (!entry.toggleBtn) throw new Error(`이벤트 ${index + 1}번째 카드의 펼치기 버튼을 찾지 못했습니다.`);
+    entry.toggleBtn.scrollIntoView({ block: "center", inline: "nearest" });
+    if (!(entry.toggleBtn instanceof HTMLButtonElement && await directMainButtonClick(entry.toggleBtn))) {
+      await click(entry.toggleBtn, 140);
+    }
+    const card = await waitFor(() => {
+      const cur = eventCardEntries()[index];
+      return cur?.isExpanded ? cur.card : null;
+    }, 4500, 80);
+    if (!card) throw new Error(`이벤트 ${index + 1}번째 카드를 펼치지 못했습니다.`);
+    return card;
+  }
+
+  async function collapseEventEntry(index) {
+    const entry = eventCardEntries()[index];
+    if (!entry || !entry.isExpanded || !entry.toggleBtn) return;
+    entry.toggleBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+    if (!(entry.toggleBtn instanceof HTMLButtonElement && await directMainButtonClick(entry.toggleBtn))) {
+      await click(entry.toggleBtn, 110);
+    }
+    await waitFor(() => {
+      const cur = eventCardEntries()[index];
+      return cur && !cur.isExpanded ? true : null;
+    }, 2500, 70);
+    await sleep(80);
+  }
+
+  function findEventAddButton() {
+    const buttons = all("button,[role='button']").filter(visible).filter((b) => !isChatPreviewElement(b));
+    return buttons.find((b) => /^(?:\+\s*)?이벤트\s*추가$/.test(norm(b.textContent))) ||
+      buttons.find((b) => /이벤트\s*추가/.test(norm(b.textContent))) ||
+      findButtonText("이벤트 추가") ||
+      null;
+  }
+
+  async function addNewEventCard(expectedCount) {
+    const addBtn = findEventAddButton();
+    if (!addBtn) throw new Error(`이벤트 ${expectedCount}번째 추가를 위한 ‘이벤트 추가’ 버튼을 찾지 못했습니다.`);
+    addBtn.scrollIntoView({ block: "center", inline: "nearest" });
+    if (addBtn instanceof HTMLButtonElement) await directClickButton(addBtn, "이벤트 추가");
+    else await click(addBtn, 160);
+
+    // 바로 카드가 추가되거나 '신규 추가' 서브메뉴가 열리는 두 경우 모두 지원
+    let added = await waitFor(() => {
+      const cur = eventCardEntries();
+      if (cur.length >= expectedCount) return cur;
+      const newMenu = exactText("신규 추가").filter(visible).map(clickable)[0];
+      if (newMenu) return "menu";
+      return null;
+    }, 4500, 80);
+
+    if (added === "menu") {
+      const newMenu = exactText("신규 추가").filter(visible).map(clickable)[0];
+      if (newMenu instanceof HTMLButtonElement) await directClickButton(newMenu, "이벤트 신규 추가");
+      else await click(newMenu, 180);
+      added = await waitFor(() => {
+        const cur = eventCardEntries();
+        return cur.length >= expectedCount ? cur : null;
+      }, 5000, 90);
+    }
+
+    if (!added || !Array.isArray(added)) {
+      throw new Error(`‘이벤트 추가’를 눌렀지만 이벤트 개수가 ${expectedCount}개로 늘지 않았습니다.`);
+    }
+    return ensureEventEntryExpanded(expectedCount - 1);
+  }
+
+  async function fillEvents(items, ui) {
+    await openTopTab("이벤트 설정", "이벤트 설정");
+    await ensureEventMasterSwitchOn(ui);
+
+    const remaining = await clearExtraEventsKeepAtMostOne(ui);
+    const createdNames = new Set();
+    const deferredLinks = [];
+
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
+      const itemLabel = `이벤트 ${i + 1}/${items.length}(${item.name})`;
+      currentStage = `${itemLabel} 입력`;
+
+      // 이전 펼쳐진 카드는 접어 DOM을 가볍게 유지
+      if (i > 0) await collapseEventEntry(i - 1);
+
+      let card;
+      if (i === 0 && remaining >= 1) {
+        card = await ensureEventEntryExpanded(0);
+      } else {
+        card = await addNewEventCard(i + 1);
+      }
+
+      const nameField = await waitFor(() => eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']"), 4000, 80);
+      const condField = eventFieldForLabel(card, "발생 조건", "textarea,[contenteditable='true']");
+      const hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
+      const sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
+      const mediaPromptField = eventFieldForLabel(card, "미디어 설명 프롬프트", "textarea,[contenteditable='true']");
+      const promptField = eventFieldForLabel(card, "이벤트 프롬프트", "textarea,[contenteditable='true']");
+
+      await setExact(nameField, item.name, `${itemLabel} 이벤트 이름`);
+      await setEventSwitch(card, "가려진 이벤트", Boolean(item.hidden), itemLabel);
+      await setEventSwitch(card, "이벤트 재진입 가능", Boolean(item.reenter), itemLabel);
+      await setExact(condField, item.condition, `${itemLabel} 발생 조건`);
+
+      if (!item.parent) {
+        await setEventParentLink(card, "", itemLabel);
+      } else if (createdNames.has(item.parent)) {
+        await setEventParentLink(card, item.parent, itemLabel);
+      } else {
+        await setEventParentLink(card, "", itemLabel);
+        deferredLinks.push({ index: i, name: item.name, parent: item.parent });
+      }
+
+      await setExact(hintField, item.hint, `${itemLabel} 힌트`);
+      await setExact(sceneField, item.scene, `${itemLabel} 연출`);
+      if (mediaPromptField && (item.mediaPrompt || readValue(mediaPromptField))) {
+        await setExact(mediaPromptField, item.mediaPrompt || "", `${itemLabel} 미디어 설명 프롬프트`);
+      }
+      await setExact(promptField, item.prompt, `${itemLabel} 이벤트 프롬프트`);
+
+      // 입력값 검증
+      if (
+        readValue(nameField) !== item.name ||
+        readValue(condField) !== item.condition ||
+        readValue(hintField) !== item.hint ||
+        readValue(sceneField) !== item.scene ||
+        readValue(promptField) !== item.prompt
+      ) {
+        throw new Error(`${itemLabel}: 입력 후 필드 값 검증에 실패했습니다.`);
+      }
+
+      createdNames.add(item.name);
+      if ((i + 1) % 10 === 0 || i === items.length - 1) {
+        ui.log(`이벤트 ${i + 1}/${items.length}: ‘${item.name}’ 입력·검증 완료`, "ok");
+      }
+    }
+
+    if (items.length > 0) await collapseEventEntry(items.length - 1);
+
+    // 만약 목록 뒤쪽에 선언된 이벤트를 참조한 항목이 있으면 2차 패스로 연결 확정
+    for (const def of deferredLinks) {
+      const itemLabel = `이벤트 ${def.index + 1}(${def.name}) 후행 연결`;
+      currentStage = itemLabel;
+      const card = await ensureEventEntryExpanded(def.index);
+      await setEventParentLink(card, def.parent, itemLabel);
+      await collapseEventEntry(def.index);
+    }
+    if (deferredLinks.length) {
+      ui.log(`이벤트 후행 연결 ${deferredLinks.length}건 추가 반영 완료`, "ok");
+    }
+  }
+
   async function preflight(ui) {
     currentStage = "프로젝트 사전 점검";
     // 이전 버전은 시작→미디어→키워드북→단축어를 미리 순회한 뒤 다시 스토리 설정으로
@@ -3051,6 +3634,7 @@
       let startNames = [];
       if (parsed.start !== null) startNames = await fillStart(parsed.start, ui);
       else if (parsed.guide !== null || parsed.recs !== null) await fillStartExtras(parsed.guide, parsed.recs, ui);
+      if (parsed.event !== null) await fillEvents(parsed.event, ui);
       if (parsed.media !== null) await fillMedia(parsed.media, startNames, payload.image, ui);
       if (parsed.keyword !== null) await fillKeyword(parsed.keyword, startNames, ui);
       if (parsed.shortcut !== null) await fillShortcuts(parsed.shortcut, ui);
