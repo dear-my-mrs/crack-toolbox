@@ -1,6 +1,6 @@
 (() => {
-  if (window.__CRACK_TXT_AUTOFILL_V48__) return;
-  window.__CRACK_TXT_AUTOFILL_V48__ = true;
+  if (window.__CRACK_TXT_AUTOFILL_V49__) return;
+  window.__CRACK_TXT_AUTOFILL_V49__ = true;
 
   const P = globalThis.CrackTxtParser;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -203,13 +203,13 @@
 
   function isChatPreviewElement(el) {
     if (!(el instanceof Element)) return false;
-    if (el.matches(".__chat_input_textarea,.ProseMirror,.tiptap") || el.closest(".__chat_input_textarea,.ProseMirror,.tiptap")) return true;
+    if (el.matches(".__chat_input_textarea,.ProseMirror,.tiptap,.react-flow") || el.closest(".__chat_input_textarea,.ProseMirror,.tiptap,.react-flow,[data-testid^='rf__']")) return true;
     const fieldset = document.querySelector("fieldset");
-    if (fieldset && !fieldset.contains(el)) {
+    if (!fieldset || !fieldset.contains(el)) {
       let node = el;
       for (let i = 0; node && i < 10; i++, node = node.parentElement) {
         const txt = norm(node.textContent);
-        if (txt.startsWith("채팅 미리보기")) return true;
+        if (txt.startsWith("채팅 미리보기") || txt.startsWith("이벤트 정렬하기채팅 미리보기")) return true;
       }
     }
     return false;
@@ -3216,28 +3216,73 @@
     return entries.sort((a, b) => (a.card.compareDocumentPosition(b.card) & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : 1));
   }
 
+  const ALL_EVENT_SECTION_LABELS = [
+    "이벤트 이름",
+    "가려진 이벤트",
+    "이벤트 재진입 가능",
+    "발생 조건",
+    "이벤트 연결",
+    "힌트",
+    "연출",
+    "미디어 설명 프롬프트",
+    "이벤트 프롬프트",
+  ];
+
+  const EVENT_FIELD_PLACEHOLDERS = {
+    "이벤트 이름": /이벤트 이름을 입력/,
+    "발생 조건": /룸메이트와 마주쳤을 때|발생 조건/,
+    "힌트": /누가 있는지 확인해보세요|힌트/,
+    "연출": /낡은 기숙사 복도 끝 방/,
+    "미디어 설명 프롬프트": /\[영상\]:/,
+    "이벤트 프롬프트": /룸메이트가 먼저 말을 건다/,
+  };
+
   function eventFieldForLabel(card, labelText, selector) {
     if (!card) return null;
-    const labels = exactText(labelText, card).filter((el) => !isChatPreviewElement(el));
-    for (const label of labels) {
+    const candidates = all(selector, card)
+      .filter(visible)
+      .filter((el) => !el.closest("button,[role='button']") && !isChatPreviewElement(el));
+    if (!candidates.length) return null;
+
+    // 1순위: DOM 문서 순서 기반 (라벨 래퍼 깊이가 7단 이상이어도 영향 없음 — '연출'의 미디어 업로드 헤더 구조 대응)
+    const label = exactText(labelText, card).find((el) => !isChatPreviewElement(el));
+    if (label) {
+      const idx = ALL_EVENT_SECTION_LABELS.indexOf(labelText);
+      const laterNames = idx >= 0 ? ALL_EVENT_SECTION_LABELS.slice(idx + 1) : [];
+      let nextBoundary = null;
+      for (const nm of laterNames) {
+        const hit = exactText(nm, card).find((el) =>
+          !isChatPreviewElement(el) && Boolean(label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)
+        );
+        if (hit) {
+          nextBoundary = hit;
+          break;
+        }
+      }
+      const between = candidates.filter((el) => {
+        if (!(label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        if (nextBoundary && !(el.compareDocumentPosition(nextBoundary) & Node.DOCUMENT_POSITION_FOLLOWING)) return false;
+        return true;
+      });
+      if (between[0]) return between[0];
+    }
+
+    // 2순위: 실제 크랙 이벤트 입력칸 placeholder 매칭 폴백
+    const phRe = EVENT_FIELD_PLACEHOLDERS[labelText];
+    if (phRe) {
+      const byPh = candidates.find((el) => phRe.test(el.getAttribute("placeholder") || ""));
+      if (byPh) return byPh;
+    }
+
+    // 3순위: Shadcn [data-slot='field'] 및 근접 거리 폴백
+    if (label) {
       const slot = label.closest("[data-slot='field']");
       if (slot && card.contains(slot)) {
         const inSlot = all(selector, slot).filter((el) => !el.closest("button,[role='button']") && !isChatPreviewElement(el));
         if (inSlot[0]) return inSlot[0];
       }
     }
-    for (const label of labels) {
-      let section = label.parentElement;
-      for (let depth = 0; section && section !== card && depth < 7; depth++, section = section.parentElement) {
-        const otherLabels = EVENT_REQUIRED_LABELS.filter((nm) => nm !== labelText).some((nm) => exactText(nm, section).length > 0);
-        if (otherLabels) break;
-        const fields = all(selector, section)
-          .filter((el) => !el.closest("button,[role='button']") && !isChatPreviewElement(el))
-          .filter((el) => label.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING);
-        if (fields[0]) return fields[0];
-      }
-    }
-    return nearestFieldForLabel(labelText, selector, card, 260);
+    return nearestFieldForLabel(labelText, selector, card, 360);
   }
 
   function eventSwitchForLabel(card, labelText) {
@@ -3275,23 +3320,25 @@
     let sw = eventSwitchForLabel(card, labelText);
     if (!sw) throw new Error(`${itemLabel}: ‘${labelText}’ 스위치를 찾지 못했습니다.`);
     if (isSwitchOn(sw) === desired) return;
-    sw.clickEl.scrollIntoView({ block: "center", inline: "nearest" });
 
-    // 1차: 신뢰 클릭 (단일 클릭 후 상태 변화를 먼저 확인해 재반전 방지)
-    await click(sw.clickEl, 130);
+    // 1차: Radix <button role="switch">는 MAIN world 직접 클릭이 가장 빠르고 정확함 (100개 연속 처리 속도 최적화)
+    if (sw.clickEl instanceof HTMLButtonElement) {
+      await directMainButtonClick(sw.clickEl);
+    }
     let ok = await waitFor(() => {
       const fresh = eventSwitchForLabel(card, labelText) || sw;
       return isSwitchOn(fresh) === desired ? true : null;
-    }, 1200, 60);
+    }, 320, 40);
 
-    // 2차: 아직 안 바뀌었을 때만 MAIN world 버튼 클릭 폴백
+    // 2차: 아직 안 바뀌었을 때만 실제 마우스 신뢰 클릭 폴백
     if (!ok) {
       sw = eventSwitchForLabel(card, labelText) || sw;
-      if (sw.clickEl instanceof HTMLButtonElement) await directMainButtonClick(sw.clickEl);
-      else {
-        try { HTMLElement.prototype.click.call(sw.clickEl); } catch (_) {}
-      }
-      ok = await waitFor(() => isSwitchOn(eventSwitchForLabel(card, labelText) || sw) === desired ? true : null, 1500, 60);
+      sw.clickEl.scrollIntoView({ block: "center", inline: "nearest" });
+      await click(sw.clickEl, 130);
+      ok = await waitFor(() => {
+        const fresh = eventSwitchForLabel(card, labelText) || sw;
+        return isSwitchOn(fresh) === desired ? true : null;
+      }, 1400, 60);
     }
 
     if (!ok) {
@@ -3337,6 +3384,20 @@
       .filter(visible)
       .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20"));
     if (popups.length) return popups[popups.length - 1];
+
+    // 실제 크랙 '이벤트 선택' 드롭다운('시작 설정' + '이벤트' 두 섹션 헤더가 뜬 팝오버) 직접 탐지 폴백
+    for (const evHdr of exactText("이벤트")) {
+      if (isChatPreviewElement(evHdr) || evHdr.closest("a[href],[role='tablist'],#crack-txt-autofill-overlay-v20")) continue;
+      let box = evHdr.parentElement;
+      for (let d = 0; box && d < 6; d++, box = box.parentElement) {
+        if (!visible(box)) continue;
+        const r = box.getBoundingClientRect();
+        if (r.width >= 120 && r.width <= 560 && r.height >= 70 && r.height <= 680 && exactText("시작 설정", box).length >= 1) {
+          return box;
+        }
+      }
+    }
+
     const dialogs = visibleDialogs();
     return dialogs[dialogs.length - 1] || null;
   }
@@ -3344,16 +3405,44 @@
   function findEventOptionInPopup(popup, wantedName, wantUnlink = false) {
     if (!popup) return null;
     const wanted = norm(wantedName);
-    const items = all("[role='option'],[role='menuitem'],[role='menuitemradio'],[cmdk-item],[data-radix-collection-item],[data-slot*='item'],button,li,label", popup)
+    const evSectionHdr = exactText("이벤트", popup)[0] || null;
+    const isGroupHeaderOrEmpty = (el) => {
+      const t = norm(el.textContent);
+      return t === "시작 설정" || t === "이벤트" || /연결할 수 있는 이벤트가 없어요/.test(t) || /^(취소|닫기)$/.test(t);
+    };
+    const rawItems = all("[role='option'],[role='menuitem'],[role='menuitemradio'],[role='menuitemcheckbox'],[cmdk-item],[data-radix-collection-item],[data-slot*='item'],button,li,label", popup)
       .filter(visible)
-      .filter((el) => !/^(취소|닫기)$/.test(norm(el.textContent)));
+      .filter((el) => !isGroupHeaderOrEmpty(el));
+
     if (wantUnlink) {
-      return items.find((el) => /^(?:선택\s*안\s*함|연결\s*안\s*함|없음|연결\s*해제|이벤트\s*선택)$/i.test(norm(el.textContent))) || null;
+      return rawItems.find((el) => /^(?:선택\s*안\s*함|연결\s*안\s*함|없음|연결\s*해제|이벤트\s*선택)$/i.test(norm(el.textContent))) || null;
     }
-    return items.find((el) => norm(el.textContent) === wanted) ||
-      items.find((el) => norm(el.textContent).replace(/^\d{1,3}[.)\s]+/, "") === wanted) ||
-      exactText(wanted, popup).map(clickable).find((el) => visible(el) && popup.contains(el)) ||
-      items.find((el) => norm(el.textContent).includes(wanted)) ||
+
+    // '시작 설정' 그룹과 '이벤트' 그룹이 함께 뜨므로 '이벤트' 헤더 아래쪽 항목을 1순위로 탐색
+    const afterEventHdr = evSectionHdr
+      ? rawItems.filter((el) => Boolean(evSectionHdr.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))
+      : rawItems;
+
+    const matchIn = (list) =>
+      list.find((el) => norm(el.textContent) === wanted) ||
+      list.find((el) => norm(el.textContent).replace(/^\d{1,3}[.)\s]+/, "") === wanted) ||
+      null;
+
+    const hitSemantic = matchIn(afterEventHdr) || matchIn(rawItems);
+    if (hitSemantic) return hitSemantic;
+
+    // 커스텀 div 행으로 렌더링된 경우 exactText 리프 기반 탐색
+    const leafHits = exactText(wanted, popup)
+      .filter((el) => el !== evSectionHdr && !isGroupHeaderOrEmpty(el))
+      .sort((a, b) => {
+        const aAfter = evSectionHdr && (evSectionHdr.compareDocumentPosition(a) & Node.DOCUMENT_POSITION_FOLLOWING) ? 0 : 1;
+        const bAfter = evSectionHdr && (evSectionHdr.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING) ? 0 : 1;
+        return aAfter - bAfter;
+      });
+    if (leafHits[0]) return clickable(leafHits[0]);
+
+    return afterEventHdr.find((el) => norm(el.textContent).includes(wanted)) ||
+      rawItems.find((el) => norm(el.textContent).includes(wanted)) ||
       null;
   }
 
@@ -3445,7 +3534,9 @@
       const popup2 = findOpenEventLinkPopup(trigger);
       const opt2 = findEventOptionInPopup(popup2, wanted, false);
       if (opt2) {
-        try { opt2.focus({ preventScroll: true }); await trustedEnter(); } catch (_) { try { HTMLElement.prototype.click.call(opt2); } catch (_) {} }
+        try { HTMLElement.prototype.click.call(opt2); } catch (_) {}
+        await sleep(80);
+        try { opt2.focus({ preventScroll: true }); await trustedEnter(); } catch (_) {}
       }
       const linked2 = await waitFor(() => {
         const t = eventLinkTrigger(card);
@@ -3455,6 +3546,12 @@
         dispatchKeyDown(document.activeElement || document.body, "Escape");
         throw new Error(`${itemLabel}: 선행 이벤트 ‘${wanted}’ 선택이 화면에 반영되지 않았습니다.`);
       }
+    }
+
+    // 다중 선택 팝오버가 열린 채 남아 아래쪽 '힌트'·'연출' 칸을 가리지 않도록 닫기
+    if (findOpenEventLinkPopup(eventLinkTrigger(card) || trigger)) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      await sleep(80);
     }
   }
 
@@ -3967,7 +4064,7 @@
 
   if (globalThis.chrome?.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message?.type === "CRACK_TXT_AUTOFILL_RUN_V48") {
+      if (message?.type === "CRACK_TXT_AUTOFILL_RUN_V49") {
         sendResponse({ ok: true });
         run(message.payload);
         return true;
@@ -3981,7 +4078,7 @@
   }
 
   globalThis.__CRACK_TXT_AUTOFILL_API__ = { run, runConfirmPatchOnly };
-  globalThis.__CRACK_TXT_AUTOFILL_V48_TEST__ = {
+  globalThis.__CRACK_TXT_AUTOFILL_V49_TEST__ = {
     run,
     runConfirmPatchOnly,
     helpers: { recommendationFields, recommendationAddButton, ensureAdvancedOpen, fillRecommendations, fillStartExtras, readTotalCount, startPageVerticalBounds, exactNativeStartPillButtons, exactStartPillRows, startRowButtons, startPills, startPillLabel, startPillPanelMatches, activeStartPillIndex, openStartPill, ensureThreeStartTabs, currentStartFields, shortcutCardRoots, shortcutCount, shortcutDeleteButtonFromCard, clearExistingShortcuts, cardRootsByLabels, promptTemplateControl, interactiveOptionForText, selectCustomPromptTemplate, storyMainField, fillStoryMain, fillStart, findTopSaveButton, applyConfirmWithPatchNote, resolvePatchContext },
