@@ -248,7 +248,7 @@ runButton.addEventListener("click", async () => {
   if (files.media && (!imageState || imageState.size > 5 * 1024 * 1024)) { render(); return; }
   try {
     const response = await sendToPage(tab.id, {
-      type: "CRACK_TXT_AUTOFILL_RUN_V47",
+      type: "CRACK_TXT_AUTOFILL_RUN_V48",
       payload: { files, fileSources: sourcesObject(), image: files.media ? imageState : null },
     });
     notice(response?.ok ? "ok" : "bad", response?.ok ? "페이지 오른쪽 아래 진행 창을 확인하세요." : (response?.error || "실행하지 못했습니다."));
