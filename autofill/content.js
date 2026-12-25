@@ -4218,6 +4218,25 @@
     return null;
   }
 
+  function findThumbnailCropModal(card) {
+    const dlgs = visibleDialogs().filter((d) => (!card || (!card.contains(d) && !d.contains(card))) && !d.closest("#crack-txt-autofill-overlay-v20"));
+    if (dlgs.length) return dlgs[dlgs.length - 1];
+    const nodes = all("div,section")
+      .filter(visible)
+      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && (!card || (!card.contains(el) && !el.contains(card))))
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width < 260 || r.height < 220) return false;
+        const st = getComputedStyle(el);
+        const z = Number(st.zIndex) || 0;
+        if (st.position !== "fixed" && st.position !== "absolute" && z < 20) return false;
+        const t = norm(el.textContent);
+        return (t.includes("자르기") || t.includes("이미지 편집") || t.includes("크롭")) && all("button", el).filter(visible).length >= 1;
+      });
+    const inner = nodes.filter((el) => !nodes.some((other) => other !== el && el.contains(other)));
+    return inner.length ? inner[inner.length - 1] : null;
+  }
+
   async function uploadEventThumbnail(cardIndex, thumbMeta, itemLabel, ui) {
     if (!thumbMeta) return false;
     if (thumbMeta.size > 5 * 1024 * 1024) {
@@ -4250,30 +4269,58 @@
     const fileObj = await loadDearestFileObject(thumbMeta, ui, itemLabel);
     assignFileObject(fileInput, fileObj);
 
-    const uploaded = await waitFor(() => {
-      // 크롭/적용 다이얼로그가 따로 뜨는 경우 확인 클릭
-      const dlg = visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
-      if (dlg) {
-        const okBtn = all("button", dlg).filter(visible).find((b) => !b.disabled && /^(적용|확인|저장|완료)$/.test(norm(b.textContent)));
-        if (okBtn) {
-          if (okBtn instanceof HTMLButtonElement) directMainButtonClick(okBtn);
-          else clickPopupElementAtPoint(okBtn, 100);
-        }
-      }
+    // 크롭(자르기) 모달이 열릴 시간을 잠깐 준 뒤, 자르기 버튼 클릭 → 모달 닫힘 + 썸네일 반영까지 대기
+    await sleep(350);
+    const startedAt = Date.now();
+    let clickedCropAt = 0;
+    let sawCropModal = false;
+    let uploaded = false;
+
+    while (Date.now() - startedAt < 25000) {
+      assertRunning();
       const curCard = eventCardEntries()[cardIndex]?.card || card;
+      const cropModal = findThumbnailCropModal(curCard);
+      if (cropModal) {
+        sawCropModal = true;
+        if (Date.now() - clickedCropAt > 700) {
+          const okBtn = all("button,[role='button']", cropModal)
+            .filter(visible)
+            .find((b) => !b.disabled && b.getAttribute("aria-disabled") !== "true" && /^(적용|적용하기|자르기|자르기\s*완료|확인|저장|저장하기|완료|등록)$/.test(norm(b.textContent)));
+          if (okBtn) {
+            clickedCropAt = Date.now();
+            if (!(okBtn instanceof HTMLButtonElement && await directMainButtonClick(okBtn))) {
+              await clickPopupElementAtPoint(okBtn, 140);
+            }
+          }
+        }
+        await sleep(160);
+        continue;
+      }
+
       const curImgs = all("img", curCard)
         .filter(visible)
         .map((im) => im.currentSrc || im.src)
         .filter((src) => src && !beforeImgs.has(src));
-      if (curImgs.length) return true;
-      if (pop && !findOpenThumbnailPopover(curCard, beforeFloating)) return true;
-      return null;
-    }, 20000, 120);
-
-    if (findOpenThumbnailPopover(eventCardEntries()[cardIndex]?.card || card, beforeFloating)) {
-      dispatchKeyDown(document.activeElement || document.body, "Escape");
-      await sleep(100);
+      if (curImgs.length) {
+        uploaded = true;
+        break;
+      }
+      if (sawCropModal && Date.now() - clickedCropAt > 500) {
+        uploaded = true;
+        break;
+      }
+      if (!sawCropModal && Date.now() - startedAt > 2500 && pop && !findOpenThumbnailPopover(curCard, beforeFloating)) {
+        uploaded = true;
+        break;
+      }
+      await sleep(140);
     }
+
+    if (findThumbnailCropModal(eventCardEntries()[cardIndex]?.card || card) || findOpenThumbnailPopover(eventCardEntries()[cardIndex]?.card || card, beforeFloating)) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      await sleep(180);
+    }
+    await sleep(200);
     return Boolean(uploaded);
   }
 
@@ -4372,8 +4419,13 @@
     const uploadBtn = findEventSceneMediaUploadButton(card);
     if (!uploadBtn) throw new Error(`${itemLabel}: ‘연출 → 미디어 업로드’ 버튼을 찾지 못했습니다.`);
 
-    await click(uploadBtn, 180);
-    const modal = await waitFor(findEventMediaUploadModal, 3200, 70);
+    await click(uploadBtn, 220);
+    let modal = await waitFor(findEventMediaUploadModal, 2400, 70);
+    if (!modal) {
+      if (uploadBtn instanceof HTMLButtonElement) await directMainButtonClick(uploadBtn);
+      else try { HTMLElement.prototype.click.call(uploadBtn); } catch (_) {}
+      modal = await waitFor(findEventMediaUploadModal, 2800, 70);
+    }
     if (!modal) throw new Error(`${itemLabel}: ‘미디어 업로드’ 선택 창이 열리지 않았습니다.`);
 
     const typeCard = findMediaTypeCardInModal(modal, kind);
