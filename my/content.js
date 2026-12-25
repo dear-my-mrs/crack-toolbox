@@ -471,6 +471,7 @@
     return api.run({
       files: read.files,
       fileSources: read.fileSources,
+      dearestEntry: read.entry || entry || null,
       image: null,
       autoConfirmPatch,
     });

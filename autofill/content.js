@@ -1,6 +1,6 @@
 (() => {
-  if (window.__CRACK_TXT_AUTOFILL_V50__) return;
-  window.__CRACK_TXT_AUTOFILL_V50__ = true;
+  if (window.__CRACK_TXT_AUTOFILL_V51__) return;
+  window.__CRACK_TXT_AUTOFILL_V51__ = true;
 
   const P = globalThis.CrackTxtParser;
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -3976,13 +3976,551 @@
     return ensureEventEntryExpanded(expectedCount - 1);
   }
 
-  async function fillEvents(items, ui) {
+  // ---------- 이벤트 썸네일 · 연출 미디어(이미지/MP4 영상/사운드) 자동 업로드 ----------
+  function foldEventAssetKey(value) {
+    return String(value ?? "")
+      .normalize("NFKC")
+      .toLowerCase()
+      .replace(/[\s_.\-·・()（）\[\]【】!！?？'"`+]+/g, "");
+  }
+
+  function matchEventAssetFile(fileList, index1Based, eventName, allItems = []) {
+    if (!Array.isArray(fileList) || !fileList.length) return null;
+    const targetFold = foldEventAssetKey(eventName);
+    const parsed = fileList.map((f) => {
+      const stemRaw = String(f.name || "").replace(/\.[^.]+$/, "").trim();
+      const cleanStem = stemRaw.replace(/^\[(?:웹툰|webtoon|영상|사운드|이미지)\]\s*/i, "").trim();
+      const numMatch = cleanStem.match(/^0*(\d{1,3})(?:[\s_.\-·)]+(.*))?$/);
+      const leadNum = numMatch ? Number(numMatch[1]) : null;
+      const restText = numMatch ? (numMatch[2] || "").trim() : "";
+      const isPureNum = /^0*\d{1,3}$/.test(cleanStem);
+      return {
+        file: f,
+        cleanStem,
+        stemFold: foldEventAssetKey(cleanStem),
+        leadNum,
+        restFold: foldEventAssetKey(restText),
+        isPureNum,
+      };
+    });
+
+    // 1순위: 이벤트 이름 정확 일치 (번호 없거나 번호+이름 일치)
+    if (targetFold) {
+      const exactTitle = parsed.find((p) =>
+        p.stemFold === targetFold || (p.leadNum === index1Based && p.restFold === targetFold)
+      );
+      if (exactTitle) return exactTitle.file;
+
+      // 2순위: 번호가 바뀌었어도 이름 본문이 정확히 일치
+      const renamedIdx = parsed.find((p) => p.restFold && p.restFold === targetFold);
+      if (renamedIdx) return renamedIdx.file;
+    }
+
+    // 3순위: 순수 번호 파일 (01.webp, 6.mp4 등)
+    const pureIdx = parsed.find((p) => p.isPureNum && p.leadNum === index1Based);
+    if (pureIdx) return pureIdx.file;
+
+    // 4순위: 번호 접두사 일치 (06_카일.mp4 등)
+    const prefixIdx = parsed.find((p) => p.leadNum === index1Based);
+    if (prefixIdx) return prefixIdx.file;
+
+    // 5순위: 번호 없는 고유 키워드 파일명 (예: 카일.mp4 → '카일의 생일 독점권' 1개만 매칭될 때)
+    for (const p of parsed) {
+      if (p.leadNum !== null || p.stemFold.length < 2) continue;
+      if (!targetFold.includes(p.stemFold)) continue;
+      const matchingEvents = (allItems || []).filter((ev) => foldEventAssetKey(ev?.name).includes(p.stemFold));
+      if (matchingEvents.length === 1) return p.file;
+    }
+    return null;
+  }
+
+  async function fetchEventMediaCatalog(payload, ui) {
+    const empty = { foundDir: false, baseLabel: "", thumbnails: [], media: [] };
+    if (!globalThis.chrome?.runtime?.sendMessage) return empty;
+    try {
+      let meta = { name: "", isAdult: null };
+      if (!payload?.dearestEntry) meta = await readStoryMeta();
+      const res = await chrome.runtime.sendMessage({
+        type: "DEAREST_LIST_EVENT_MEDIA",
+        entry: payload?.dearestEntry || null,
+        name: meta.name || "",
+        isAdult: meta.isAdult,
+      });
+      if (!res?.ok) return empty;
+      if (res.foundDir) {
+        ui.log(
+          `이벤트 미디어 폴더(${res.baseLabel}): thumbnail ${res.thumbnails?.length || 0}개 · media ${res.media?.length || 0}개 인식`,
+          (res.thumbnails?.length || res.media?.length) ? "ok" : ""
+        );
+      }
+      return {
+        foundDir: Boolean(res.foundDir),
+        baseLabel: res.baseLabel || "",
+        thumbnails: Array.isArray(res.thumbnails) ? res.thumbnails : [],
+        media: Array.isArray(res.media) ? res.media : [],
+      };
+    } catch (_) {
+      return empty;
+    }
+  }
+
+  async function loadDearestFileObject(fileMeta, ui = null, itemLabel = "") {
+    const CHUNK_BYTES = 3 * 1024 * 1024;
+    const total = Number(fileMeta?.size || 0);
+    const parts = [];
+    let offset = 0;
+    let mime = fileMeta?.type || "application/octet-stream";
+    const isLarge = total >= 12 * 1024 * 1024;
+    if (isLarge && ui) {
+      ui.log(`${itemLabel}: 대용량 미디어 읽는 중 (${fileMeta.name} · ${(total / (1024 * 1024)).toFixed(1)}MB)…`);
+    }
+
+    while (offset < total || (total === 0 && offset === 0)) {
+      assertRunning();
+      const res = await chrome.runtime.sendMessage({
+        type: "DEAREST_READ_BINARY_CHUNK",
+        pathParts: fileMeta.pathParts,
+        offset,
+        length: CHUNK_BYTES,
+      });
+      if (!res?.ok) {
+        throw new Error(`${itemLabel}: 파일 읽기 실패 (${fileMeta.name}) — ${res?.error || "알 수 없는 오류"}`);
+      }
+      if (res.mime) mime = res.mime;
+      const bin = atob(res.base64 || "");
+      const arr = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+      parts.push(arr);
+      if (!res.byteLength || total === 0) break;
+      offset += res.byteLength;
+    }
+    return new File(parts, fileMeta.name, { type: mime, lastModified: Date.now() });
+  }
+
+  function assignFileObject(input, fileObj) {
+    const transfer = new DataTransfer();
+    transfer.items.add(fileObj);
+    try {
+      input.files = transfer.files;
+    } catch (_) {
+      Object.defineProperty(input, "files", { value: transfer.files, configurable: true });
+    }
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  async function captureFileInputFromTrigger(triggerEl, scopeRoot = null) {
+    if (!triggerEl) return null;
+    if (triggerEl instanceof HTMLLabelElement) {
+      const associated = triggerEl.control || (triggerEl.htmlFor ? document.getElementById(triggerEl.htmlFor) : null);
+      if (associated instanceof HTMLInputElement && associated.type === "file" && !associated.disabled) return associated;
+    }
+    const nested = triggerEl.querySelector?.("input[type='file']:not(:disabled)");
+    if (nested instanceof HTMLInputElement) return nested;
+
+    const before = new Set(all("input[type='file']"));
+    for (const el of before) delete el.dataset.crackTxtCapturedFileInput;
+
+    const pickCapturedOrFresh = () => {
+      const cap = all("input[type='file']").find((el) => el.dataset.crackTxtCapturedFileInput === "1");
+      if (cap) return cap;
+      const fresh = all("input[type='file']").find((el) => !before.has(el) && !el.disabled);
+      return fresh || null;
+    };
+
+    // 1차: OS 파일 탐색기 창이 뜨지 않도록 MAIN world 파일 포착 무장 후 직접 클릭
+    await armFileCapture();
+    if (triggerEl instanceof HTMLButtonElement) {
+      await directMainButtonClick(triggerEl);
+    } else {
+      try { HTMLElement.prototype.click.call(triggerEl); } catch (_) {}
+    }
+    let input = await waitFor(pickCapturedOrFresh, 1000, 50);
+    if (input) return input;
+
+    // 2차: 합성 포인터+클릭 시퀀스 (비신뢰 이벤트라 OS 파일 창을 띄우지 않고 React 핸들러만 실행)
+    await armFileCapture();
+    nativeTabClick(triggerEl);
+    input = await waitFor(pickCapturedOrFresh, 900, 50);
+    if (input) return input;
+
+    // 3차: 신뢰 클릭 폴백 (page-bridge의 HTMLInputElement.prototype.click 가로채기가 여전히 무장된 상태)
+    await armFileCapture();
+    await clickPopupElementAtPoint(triggerEl, 130);
+    input = await waitFor(() => {
+      const hit = pickCapturedOrFresh();
+      if (hit) return hit;
+      if (scopeRoot) {
+        const scoped = all("input[type='file']", scopeRoot).find((el) => !el.disabled);
+        if (scoped) return scoped;
+      }
+      return null;
+    }, 1300, 60);
+    return input;
+  }
+
+  function eventThumbnailTrigger(card) {
+    if (!card) return null;
+    const cr = card.getBoundingClientRect();
+    const nameLabel = exactText("이벤트 이름", card)[0];
+    const topLimit = nameLabel ? nameLabel.getBoundingClientRect().top + 12 : cr.top + 120;
+    const handles = new Set(keywordHandleNodes(card));
+    const isHandleRelated = (el) => [...handles].some((h) => h === el || h.contains(el) || el.contains(h));
+
+    const candidates = all("button,[role='button'],label,div", card)
+      .filter(visible)
+      .filter((el) => !isHandleRelated(el))
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.bottom > topLimit || r.left > cr.left + cr.width * 0.36) return false;
+        if (r.width < 26 || r.width > 96 || r.height < 26 || r.height > 96) return false;
+        if (Math.abs(r.width - r.height) > 24) return false;
+        return Boolean(el.querySelector("img,svg"));
+      })
+      .sort((a, b) => {
+        const aSem = a.matches("button,[role='button'],label") ? 0 : 1;
+        const bSem = b.matches("button,[role='button'],label") ? 0 : 1;
+        if (aSem !== bSem) return aSem - bSem;
+        const ar = a.getBoundingClientRect();
+        const br = b.getBoundingClientRect();
+        return (br.width * br.height) - (ar.width * ar.height);
+      });
+
+    const raw = candidates[0] || null;
+    if (!raw) return null;
+    const promoted = clickable(raw);
+    if (promoted && visible(promoted) && promoted.getBoundingClientRect().width <= 130) return promoted;
+    return raw;
+  }
+
+  function findOpenThumbnailPopover(card, beforeFloating) {
+    const byText = all("div,section")
+      .filter(visible)
+      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && (!card || !el.contains(card)))
+      .filter((el) => {
+        const r = el.getBoundingClientRect();
+        if (r.width < 160 || r.width > 560 || r.height < 70 || r.height > 460) return false;
+        const t = norm(el.textContent);
+        return t.includes("이벤트 썸네일") || t.includes("이미지 올리기");
+      });
+    const outer = byText.filter((el) => !byText.some((other) => other !== el && other.contains(el)));
+    if (outer.length) return outer[outer.length - 1];
+
+    if (beforeFloating) {
+      const fresh = all("div,section,[role='dialog'],[data-radix-popper-content-wrapper]")
+        .filter((el) => visible(el) && !beforeFloating.has(el) && !el.closest("#crack-txt-autofill-overlay-v20,.react-flow"))
+        .filter((el) => {
+          const r = el.getBoundingClientRect();
+          return r.width >= 150 && r.width <= 560 && r.height >= 60 && r.height <= 460 && all("button", el).length >= 1;
+        });
+      if (fresh.length) return fresh[fresh.length - 1];
+    }
+    return null;
+  }
+
+  async function uploadEventThumbnail(cardIndex, thumbMeta, itemLabel, ui) {
+    if (!thumbMeta) return false;
+    if (thumbMeta.size > 5 * 1024 * 1024) {
+      ui.log(`${itemLabel}: 썸네일 ‘${thumbMeta.name}’이(가) 5MB를 넘어 건너뜁니다.`, "warn");
+      return false;
+    }
+    currentStage = `${itemLabel} 썸네일 업로드`;
+    let card = await ensureEventEntryExpanded(cardIndex);
+    const thumbBtn = eventThumbnailTrigger(card);
+    if (!thumbBtn) {
+      ui.log(`${itemLabel}: 썸네일 버튼을 찾지 못해 건너뜁니다.`, "warn");
+      return false;
+    }
+
+    const beforeImgs = new Set(all("img", card).map((im) => im.currentSrc || im.src).filter(Boolean));
+    const beforeFloating = new Set(all("div,section,[role='dialog'],[data-radix-popper-content-wrapper]").filter(visible));
+
+    await click(thumbBtn, 180);
+    const pop = await waitFor(() => findOpenThumbnailPopover(card, beforeFloating), 2200, 60);
+    const uploadBtn = pop
+      ? (findButtonText("이미지 올리기", pop) || findButtonText("이미지 변경", pop) || findButtonText("변경", pop) || findButtonText("업로드", pop) || all("button", pop).filter(visible)[0])
+      : thumbBtn;
+
+    const fileInput = await captureFileInputFromTrigger(uploadBtn, pop || card);
+    if (!fileInput) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      throw new Error(`${itemLabel}: ‘이벤트 썸네일 → 이미지 올리기’ 파일 입력칸을 포착하지 못했습니다.`);
+    }
+
+    const fileObj = await loadDearestFileObject(thumbMeta, ui, itemLabel);
+    assignFileObject(fileInput, fileObj);
+
+    const uploaded = await waitFor(() => {
+      // 크롭/적용 다이얼로그가 따로 뜨는 경우 확인 클릭
+      const dlg = visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
+      if (dlg) {
+        const okBtn = all("button", dlg).filter(visible).find((b) => !b.disabled && /^(적용|확인|저장|완료)$/.test(norm(b.textContent)));
+        if (okBtn) {
+          if (okBtn instanceof HTMLButtonElement) directMainButtonClick(okBtn);
+          else clickPopupElementAtPoint(okBtn, 100);
+        }
+      }
+      const curCard = eventCardEntries()[cardIndex]?.card || card;
+      const curImgs = all("img", curCard)
+        .filter(visible)
+        .map((im) => im.currentSrc || im.src)
+        .filter((src) => src && !beforeImgs.has(src));
+      if (curImgs.length) return true;
+      if (pop && !findOpenThumbnailPopover(curCard, beforeFloating)) return true;
+      return null;
+    }, 20000, 120);
+
+    if (findOpenThumbnailPopover(eventCardEntries()[cardIndex]?.card || card, beforeFloating)) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      await sleep(100);
+    }
+    return Boolean(uploaded);
+  }
+
+  function classifyEventMediaKind(fileMeta) {
+    const name = String(fileMeta?.name || "").toLowerCase();
+    const mime = String(fileMeta?.type || "").toLowerCase();
+    if (/\.(mp4|webm|mov)$/i.test(name) || mime.startsWith("video/")) return "video";
+    if (/\.(mp3|wav|m4a)$/i.test(name) || mime.startsWith("audio/")) return "audio";
+    if (/^(?:\[웹툰\]|웹툰_)/i.test(fileMeta?.name || "")) return "webtoon";
+    return "image";
+  }
+
+  function findEventSceneMediaUploadButton(card) {
+    if (!card) return null;
+    const sceneLabel = exactText("연출", card).find((el) => !isChatPreviewElement(el));
+    const nextLabel = exactText("미디어 설명 프롬프트", card).find((el) => !isChatPreviewElement(el));
+    if (sceneLabel) {
+      const between = all("button,[role='button']", card)
+        .filter(visible)
+        .filter((b) => isBetweenNodes(b, sceneLabel, nextLabel))
+        .find((b) => /미디어\s*업로드/.test(norm(b.textContent)));
+      if (between) return between;
+    }
+    return all("button,[role='button']", card)
+      .filter(visible)
+      .filter((b) => !isChatPreviewElement(b))
+      .find((b) => /미디어\s*업로드/.test(norm(b.textContent))) || null;
+  }
+
+  function findEventMediaUploadModal() {
+    const titles = deepestExactNodesIn(document, "미디어 업로드")
+      .filter((el) => !el.closest("button,[role='button'],#crack-txt-autofill-overlay-v20"));
+    for (const t of titles) {
+      const dlg = t.closest("[role='dialog']");
+      if (dlg && visible(dlg)) return dlg;
+      let box = t.parentElement;
+      for (let d = 0; box && d < 8; d++, box = box.parentElement) {
+        if (!visible(box)) continue;
+        const r = box.getBoundingClientRect();
+        const txt = norm(box.textContent);
+        if (r.width >= 320 && r.height >= 180 && txt.includes("이미지") && txt.includes("영상")) {
+          return box;
+        }
+      }
+    }
+    return visibleDialogs().find((d) => {
+      const txt = norm(d.textContent);
+      return txt.includes("미디어 업로드") && txt.includes("이미지") && txt.includes("영상");
+    }) || null;
+  }
+
+  function findMediaTypeCardInModal(modal, kind) {
+    if (!modal) return null;
+    const labelMap = { webtoon: "웹툰", image: "이미지", video: "영상", audio: "사운드" };
+    const wantedLabel = labelMap[kind] || "이미지";
+    const leaves = deepestExactNodesIn(modal, wantedLabel);
+    for (const leaf of leaves) {
+      let cur = leaf;
+      let best = leaf;
+      for (let d = 0; cur && cur !== modal && d < 6; d++, cur = cur.parentElement) {
+        if (!visible(cur)) break;
+        const r = cur.getBoundingClientRect();
+        const txt = norm(cur.textContent);
+        // 4개 카드가 함께 묶인 부모 행으로 올라가지 않도록 단일 카드 폭·텍스트 제한
+        if (r.width > 340) break;
+        if (wantedLabel === "이미지" && (txt.includes("웹툰") || txt.includes("영상"))) break;
+        if (wantedLabel === "영상" && (txt.includes("이미지") || txt.includes("사운드"))) break;
+        if (wantedLabel === "사운드" && txt.includes("영상")) break;
+        if (wantedLabel === "웹툰" && txt.includes("GIF")) break;
+        best = cur;
+        if (cur.matches("button,[role='button'],label")) return cur;
+      }
+      if (best) return best;
+    }
+    return null;
+  }
+
+  async function uploadEventSceneMedia(cardIndex, mediaMeta, item, itemLabel, ui) {
+    if (!mediaMeta) return null;
+    const kind = classifyEventMediaKind(mediaMeta);
+    if (kind === "image" && mediaMeta.size > 5 * 1024 * 1024) {
+      ui.log(`${itemLabel}: 연출 이미지 ‘${mediaMeta.name}’이(가) 5MB를 넘어 건너뜁니다.`, "warn");
+      return null;
+    }
+    if (kind === "video" && mediaMeta.size > 500 * 1024 * 1024) {
+      ui.log(`${itemLabel}: 연출 영상 ‘${mediaMeta.name}’이(가) 500MB를 넘어 건너뜁니다.`, "warn");
+      return null;
+    }
+
+    currentStage = `${itemLabel} 연출 미디어(${kind === "video" ? "영상" : kind === "audio" ? "사운드" : "이미지"}) 업로드`;
+    let card = await ensureEventEntryExpanded(cardIndex);
+    let sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
+    const beforeScene = sceneField ? readValue(sceneField) : "";
+    const beforeMdSet = new Set(beforeScene.match(/!\[[^\]]*\]\([^)]+\)/g) || []);
+
+    const uploadBtn = findEventSceneMediaUploadButton(card);
+    if (!uploadBtn) throw new Error(`${itemLabel}: ‘연출 → 미디어 업로드’ 버튼을 찾지 못했습니다.`);
+
+    await click(uploadBtn, 180);
+    const modal = await waitFor(findEventMediaUploadModal, 3200, 70);
+    if (!modal) throw new Error(`${itemLabel}: ‘미디어 업로드’ 선택 창이 열리지 않았습니다.`);
+
+    const typeCard = findMediaTypeCardInModal(modal, kind);
+    if (!typeCard) {
+      dispatchKeyDown(document.activeElement || document.body, "Escape");
+      throw new Error(`${itemLabel}: 미디어 업로드 창에서 ‘${kind === "video" ? "영상" : kind === "audio" ? "사운드" : "이미지"}’ 카드를 찾지 못했습니다.`);
+    }
+
+    const fileInput = await captureFileInputFromTrigger(typeCard, modal);
+    if (!fileInput) {
+      const cancelBtn = findButtonText("취소", modal);
+      if (cancelBtn) await clickPopupElementAtPoint(cancelBtn, 100);
+      throw new Error(`${itemLabel}: 미디어 파일 입력칸(input[type=file])을 포착하지 못했습니다.`);
+    }
+
+    const fileObj = await loadDearestFileObject(mediaMeta, ui, itemLabel);
+    assignFileObject(fileInput, fileObj);
+
+    const timeoutMs = (kind === "video" || kind === "audio") ? 240000 : 45000;
+    const startedAt = Date.now();
+    let clickedActionAt = 0;
+    let insertedMarkdown = "";
+    let completed = false;
+
+    while (Date.now() - startedAt < timeoutMs) {
+      assertRunning();
+      await sleep(160);
+
+      card = eventCardEntries()[cardIndex]?.card || card;
+      sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']") || sceneField;
+      const curVal = sceneField ? readValue(sceneField) : "";
+      const mdMatches = curVal.match(/!\[[^\]]*\]\(https?:\/\/[^)\s]+\)/g) || curVal.match(/!\[[^\]]*\]\([^)]+\)/g) || [];
+      const newMd = mdMatches.find((m) => !beforeMdSet.has(m)) || "";
+      if (newMd) {
+        insertedMarkdown = newMd;
+        if (kind === "image" || kind === "webtoon") {
+          completed = true;
+          break;
+        }
+      }
+
+      // 1) 열린 모달/다이얼로그 안에 [삽입]/[확인]/[적용]/[완료] 버튼이 활성화됐으면 클릭
+      const openModal = findEventMediaUploadModal() || visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
+      if (openModal && Date.now() - clickedActionAt > 650) {
+        const altInput = all("input:not([type='file']):not([type='hidden']),textarea", openModal)
+          .filter(visible)
+          .find((f) => !readValue(f).trim());
+        if (altInput) {
+          nativeSetValue(altInput, item.name);
+          await sleep(80);
+        }
+        const posBtn = all("button,[role='button']", openModal)
+          .filter(visible)
+          .find((b) => !b.disabled && b.getAttribute("aria-disabled") !== "true" && /^(삽입|본문\s*삽입|추가|등록|확인|완료|적용)$/.test(norm(b.textContent)));
+        if (posBtn) {
+          clickedActionAt = Date.now();
+          if (posBtn instanceof HTMLButtonElement) {
+            const ok = await directMainButtonClick(posBtn);
+            if (!ok) await clickPopupElementAtPoint(posBtn, 160);
+          } else {
+            await clickPopupElementAtPoint(posBtn, 160);
+          }
+          continue;
+        }
+      }
+
+      // 2) 연출 구역 안 업로드된 미디어 칩/카드의 [삽입] 버튼 클릭
+      const sceneLabel = exactText("연출", card).find((el) => !isChatPreviewElement(el));
+      const nextLabel = exactText("미디어 설명 프롬프트", card).find((el) => !isChatPreviewElement(el));
+      const sectionBtns = sceneLabel
+        ? all("button,[role='button']", card).filter(visible).filter((b) => isBetweenNodes(b, sceneLabel, nextLabel))
+        : [];
+      const insertBtn = sectionBtns.find((b) => !b.disabled && /^(삽입|본문\s*삽입)$/.test(norm(b.textContent)));
+      if (insertBtn && Date.now() - clickedActionAt > 650) {
+        clickedActionAt = Date.now();
+        if (!(insertBtn instanceof HTMLButtonElement && await directMainButtonClick(insertBtn))) {
+          await clickPopupElementAtPoint(insertBtn, 180);
+        }
+        continue;
+      }
+
+      // 3) 영상·사운드(또는 본문 외 첨부형 미디어)는 모달이 닫히고 업로드 중 표시가 사라진 뒤 첨부 요소가 보이면 완료
+      if ((kind === "video" || kind === "audio") && !findEventMediaUploadModal() && Date.now() - startedAt > 700) {
+        const busyInCard = all("[aria-busy='true'],[role='progressbar']", card).some(visible) ||
+          textContaining("업로드 중", card).length > 0;
+        if (!busyInCard) {
+          const hasMediaAttachment = Boolean(insertedMarkdown) ||
+            all("video,audio", card).length > 0 ||
+            textContaining(mediaMeta.name, card).length > 0 ||
+            sectionBtns.some((b) => !/미디어\s*업로드/.test(norm(b.textContent)));
+          if (hasMediaAttachment) {
+            completed = true;
+            break;
+          }
+        }
+      }
+    }
+
+    if (!completed && !insertedMarkdown) {
+      if (findEventMediaUploadModal()) {
+        const cancel = findButtonText("취소", findEventMediaUploadModal());
+        if (cancel) await clickPopupElementAtPoint(cancel, 100);
+      }
+      throw new Error(`${itemLabel}: 연출 미디어(${mediaMeta.name}) 업로드·삽입 결과를 확인하지 못했습니다.`);
+    }
+
+    return { kind, insertedMarkdown, fileName: mediaMeta.name };
+  }
+
+  function injectImageAboveDialogue(sceneText, markdownTag) {
+    const base = String(sceneText ?? "").trim();
+    const md = String(markdownTag ?? "").trim();
+    if (!md) return base;
+    if (base.includes(md)) return base;
+
+    const lines = base.split("\n");
+    const speakerIdx = lines.findIndex((ln) => /^[ \t]*— \*\*[^*\n]+\*\*[ \t]*$/.test(ln));
+    if (speakerIdx >= 0) {
+      const before = lines.slice(0, speakerIdx).join("\n").replace(/\s+$/, "");
+      const after = lines.slice(speakerIdx).join("\n").replace(/^\s+/, "");
+      return before ? `${before}\n\n${md}\n\n${after}` : `${md}\n\n${after}`;
+    }
+    return base ? `${base}\n\n${md}` : md;
+  }
+
+  function formatEventMediaPrompt(rawPrompt, uploadRes, eventName) {
+    const text = String(rawPrompt ?? "").trim();
+    if (!text) return "";
+    if (/^(?:!\[|\[영상\]|\[사운드\])/.test(text)) return text;
+    if (!uploadRes) return "";
+    if (uploadRes.kind === "video") return `[영상]: ${text}`;
+    if (uploadRes.kind === "audio") return `[사운드]: ${text}`;
+    const altMatch = String(uploadRes.insertedMarkdown || "").match(/^!\[([^\]]*)\]/);
+    const caption = (altMatch && altMatch[1].trim()) || eventName || "이벤트 삽화";
+    return `![${caption}]: ${text}`;
+  }
+
+  async function fillEvents(items, ui, payload = {}) {
     await openTopTab("이벤트 설정", "오른쪽 토글로 켜고 끌 수 있어요");
     await ensureEventMasterSwitchOn(ui);
 
+    const mediaCatalog = await fetchEventMediaCatalog(payload, ui);
     const remaining = await clearExtraEventsKeepAtMostOne(ui);
     const createdNames = new Set();
     const deferredLinks = [];
+    let uploadedThumbCount = 0;
+    let uploadedMediaCount = 0;
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -3999,16 +4537,20 @@
         card = await addNewEventCard(i + 1);
       }
 
-      const nameField = await waitFor(() => eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']"), 4000, 80);
-      const condField = eventFieldForLabel(card, "발생 조건", "textarea,[contenteditable='true']");
-      const hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
-      const sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
-      const mediaPromptField = eventFieldForLabel(card, "미디어 설명 프롬프트", "textarea,[contenteditable='true']");
-      const promptField = eventFieldForLabel(card, "이벤트 프롬프트", "textarea,[contenteditable='true']");
-
+      let nameField = await waitFor(() => eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']"), 4000, 80);
       await setExact(nameField, item.name, `${itemLabel} 이벤트 이름`);
       await setEventSwitch(card, "가려진 이벤트", Boolean(item.hidden), itemLabel);
       await setEventSwitch(card, "이벤트 재진입 가능", Boolean(item.reenter), itemLabel);
+
+      // 1) 이벤트 썸네일 업로드 (이미지/이벤트/{S|US}/thumbnail 매칭 파일이 있을 때만)
+      const thumbFile = matchEventAssetFile(mediaCatalog.thumbnails, i + 1, item.name, items);
+      if (thumbFile) {
+        const thumbOk = await uploadEventThumbnail(i, thumbFile, itemLabel, ui);
+        if (thumbOk) uploadedThumbCount += 1;
+        card = await ensureEventEntryExpanded(i);
+      }
+
+      let condField = eventFieldForLabel(card, "발생 조건", "textarea,[contenteditable='true']");
       await setExact(condField, item.condition, `${itemLabel} 발생 조건`);
 
       if (!item.parent) {
@@ -4020,27 +4562,63 @@
         deferredLinks.push({ index: i, name: item.name, parent: item.parent });
       }
 
+      let hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
       await setExact(hintField, item.hint, `${itemLabel} 힌트`);
-      await setExact(sceneField, item.scene, `${itemLabel} 연출`);
-      if (mediaPromptField && (item.mediaPrompt || readValue(mediaPromptField))) {
-        await setExact(mediaPromptField, item.mediaPrompt || "", `${itemLabel} 미디어 설명 프롬프트`);
+
+      // 2) 연출 미디어 업로드 (이미지/이벤트/{S|US}/media 매칭 파일이 있을 때만: 이미지·MP4 영상·사운드 자동 분기)
+      const mediaFile = matchEventAssetFile(mediaCatalog.media, i + 1, item.name, items);
+      let mediaUploadRes = null;
+      if (mediaFile) {
+        mediaUploadRes = await uploadEventSceneMedia(i, mediaFile, item, itemLabel, ui);
+        if (mediaUploadRes) uploadedMediaCount += 1;
+        card = await ensureEventEntryExpanded(i);
       }
+
+      const expectedScene = mediaUploadRes?.insertedMarkdown
+        ? injectImageAboveDialogue(item.scene, mediaUploadRes.insertedMarkdown)
+        : item.scene;
+      if (expectedScene.length > 1000) {
+        throw new Error(`${itemLabel}: 연출 텍스트+이미지 주소 길이가 1000자를 넘습니다. (${expectedScene.length}자)`);
+      }
+
+      let sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
+      let mediaPromptField = eventFieldForLabel(card, "미디어 설명 프롬프트", "textarea,[contenteditable='true']");
+      let promptField = eventFieldForLabel(card, "이벤트 프롬프트", "textarea,[contenteditable='true']");
+
+      await setExact(sceneField, expectedScene, `${itemLabel} 연출`);
+
+      const desiredMediaPrompt = mediaUploadRes
+        ? formatEventMediaPrompt(item.mediaPrompt, mediaUploadRes, item.name)
+        : (/^(?:!\[|\[영상\]|\[사운드\])/.test(String(item.mediaPrompt || "").trim()) ? item.mediaPrompt : "");
+      if (mediaPromptField && (desiredMediaPrompt || readValue(mediaPromptField))) {
+        await setExact(mediaPromptField, desiredMediaPrompt, `${itemLabel} 미디어 설명 프롬프트`);
+      }
+
       await setExact(promptField, item.prompt, `${itemLabel} 이벤트 프롬프트`);
 
       // 입력값 검증
+      nameField = eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']") || nameField;
+      condField = eventFieldForLabel(card, "발생 조건", "textarea,[contenteditable='true']") || condField;
+      hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']") || hintField;
+      sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']") || sceneField;
+      promptField = eventFieldForLabel(card, "이벤트 프롬프트", "textarea,[contenteditable='true']") || promptField;
       if (
         readValue(nameField) !== item.name ||
         readValue(condField) !== item.condition ||
         readValue(hintField) !== item.hint ||
-        readValue(sceneField) !== item.scene ||
+        readValue(sceneField) !== expectedScene ||
         readValue(promptField) !== item.prompt
       ) {
         throw new Error(`${itemLabel}: 입력 후 필드 값 검증에 실패했습니다.`);
       }
 
       createdNames.add(item.name);
-      if ((i + 1) % 10 === 0 || i === items.length - 1) {
-        ui.log(`이벤트 ${i + 1}/${items.length}: ‘${item.name}’ 입력·검증 완료`, "ok");
+      if ((i + 1) % 10 === 0 || i === items.length - 1 || thumbFile || mediaFile) {
+        const mediaNote = [
+          thumbFile ? `썸네일(${thumbFile.name})` : "",
+          mediaUploadRes ? `연출 ${mediaUploadRes.kind === "video" ? "영상" : mediaUploadRes.kind === "audio" ? "사운드" : "이미지"}(${mediaFile.name})` : "",
+        ].filter(Boolean).join(" + ");
+        ui.log(`이벤트 ${i + 1}/${items.length}: ‘${item.name}’ 입력·검증 완료${mediaNote ? ` · ${mediaNote}` : ""}`, "ok");
       }
     }
 
@@ -4056,6 +4634,9 @@
     }
     if (deferredLinks.length) {
       ui.log(`이벤트 후행 연결 ${deferredLinks.length}건 추가 반영 완료`, "ok");
+    }
+    if (uploadedThumbCount || uploadedMediaCount) {
+      ui.log(`이벤트 미디어 총괄: 썸네일 ${uploadedThumbCount}개 · 연출 미디어 ${uploadedMediaCount}개 업로드 완료`, "ok");
     }
   }
 
@@ -4286,7 +4867,7 @@
       let startNames = [];
       if (parsed.start !== null) startNames = await fillStart(parsed.start, ui);
       else if (parsed.guide !== null || parsed.recs !== null) await fillStartExtras(parsed.guide, parsed.recs, ui);
-      if (parsed.event !== null) await fillEvents(parsed.event, ui);
+      if (parsed.event !== null) await fillEvents(parsed.event, ui, payload);
       if (parsed.media !== null) await fillMedia(parsed.media, startNames, payload.image, ui);
       if (parsed.keyword !== null) await fillKeyword(parsed.keyword, startNames, ui);
       if (parsed.shortcut !== null) await fillShortcuts(parsed.shortcut, ui);
@@ -4339,7 +4920,7 @@
 
   if (globalThis.chrome?.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-      if (message?.type === "CRACK_TXT_AUTOFILL_RUN_V50") {
+      if (message?.type === "CRACK_TXT_AUTOFILL_RUN_V51") {
         sendResponse({ ok: true });
         run(message.payload);
         return true;
@@ -4353,7 +4934,7 @@
   }
 
   globalThis.__CRACK_TXT_AUTOFILL_API__ = { run, runConfirmPatchOnly };
-  globalThis.__CRACK_TXT_AUTOFILL_V50_TEST__ = {
+  globalThis.__CRACK_TXT_AUTOFILL_V51_TEST__ = {
     run,
     runConfirmPatchOnly,
     helpers: { recommendationFields, recommendationAddButton, ensureAdvancedOpen, fillRecommendations, fillStartExtras, readTotalCount, startPageVerticalBounds, exactNativeStartPillButtons, exactStartPillRows, startRowButtons, startPills, startPillLabel, startPillPanelMatches, activeStartPillIndex, openStartPill, ensureThreeStartTabs, currentStartFields, shortcutCardRoots, shortcutCount, shortcutDeleteButtonFromCard, clearExistingShortcuts, cardRootsByLabels, promptTemplateControl, interactiveOptionForText, selectCustomPromptTemplate, storyMainField, fillStoryMain, fillStart, findTopSaveButton, applyConfirmWithPatchNote, resolvePatchContext },
