@@ -31,12 +31,13 @@
     hud: [],        // 주석 칸 이름 (@hud)
     watch: [],      // 등장 감시 단어 (@watch)
     grab: [],       // [{name, re}] (@grab)
-    header: 3       // 응답 앞 N줄을 헤더로 기록 (@header off = 0)
+    header: 3,      // 응답 앞 N줄을 헤더로 기록 (@header off = 0)
+    event: null     // @event skip|accept (null = 패널 설정 따름)
   });
 
   let cfg = DEFAULTS();
   let turns = [], idx = 0, state = "idle", log = [], fails = 0, abort = false;
-  let apiOn = false, chatroomId = null, saved = {};
+  let apiOn = false, chatroomId = null, saved = {}, eventPolicy = "skip";
 
   // 크롬은 안 보는 탭의 setTimeout 을 늦춘다(몇 분 지나면 1분에 한 번까지).
   // 워커 안의 타이머는 그 제한을 받지 않으므로 대기는 워커로 잰다.
@@ -326,6 +327,12 @@
           out.cfg.header = /^(off|0|no)$/i.test(v) ? 0 : (parseInt(v, 10) || 3);
           i++; continue;
         }
+        if (k === "event") {
+          if (/^(skip|건너뛰기|스킵|off)$/i.test(v)) out.cfg.event = "skip";
+          else if (/^(accept|enter|수락|들어가기|진입|on)$/i.test(v)) out.cfg.event = "accept";
+          else out.errors.push(`${i + 1}행: @event 값은 skip(건너뛰기) 또는 accept(수락)`);
+          i++; continue;
+        }
         if (k === "grab") {
           const eq = v.indexOf("=");
           if (eq < 1) out.errors.push(`${i + 1}행: @grab 은 이름=정규식 형식`);
@@ -511,18 +518,188 @@
     return !isEmpty(editor);
   }
 
+  // ===================== 이벤트 배너 · 건너뛰기 확인 팝업 자동 처리 =====================
+  // 크랙에서 이벤트가 열리면 2단계 UI가 뜬다:
+  //   1) 채팅 하단 인라인 배너(<section>): "새 이벤트에 들어가시겠습니까?" [건너뛰기] [수락]
+  //   2) 배너에서 건너뛰기를 누르거나 배너가 떠 있는 채 메시지·추천답변을 보낼 때 뜨는 모달([role="dialog"]):
+  //      "이벤트를 건너뛸까요?" ("나중에 이벤트 목록에서 들어갈 수 있어요") [취소] [건너뛰기]
+  // QA 러너가 실제 실행 중(state === "running" && !abort)일 때만 동작하며, 수동 플레이나 '다시 보지 않기' 저장값은 건드리지 않는다.
+  const EVENT_BANNER_RE = /새\s*이벤트에\s*들어가(?:시겠습니까|시겠어요)\??/;
+  const EVENT_SKIP_DIALOG_RE = /이벤트.{0,12}건너(?:뛸까요|뛰시겠)/;
+  const EVENT_ENTER_DIALOG_RE = /이벤트에\s*들어가(?:시겠습니까|시겠어요|실래요)\??/;
+  const effectiveEventPolicy = override => override || cfg.event || eventPolicy || "skip";
+
+  function openDialogs() {
+    return [...document.querySelectorAll('[role="dialog"],[role="alertdialog"]')]
+      .filter(d => !d.closest("#" + PANEL_ID) && d.getAttribute("data-state") !== "closed" && visible(d));
+  }
+  function dialogTextMatch(d, re) {
+    return [...d.querySelectorAll("h1,h2,h3,h4,p,div,span")].some(e => {
+      if (e.children.length > 3) return false;
+      const t = cleanText(e);
+      return t && t.length <= 80 && re.test(t);
+    });
+  }
+  function hasOpenEventDialog() {
+    return openDialogs().some(d => dialogTextMatch(d, EVENT_SKIP_DIALOG_RE) || dialogTextMatch(d, EVENT_ENTER_DIALOG_RE));
+  }
+  function dismissEventDialogs(overridePolicy) {
+    if (abort || state !== "running") return false;
+    const policy = effectiveEventPolicy(overridePolicy);
+    const now = Date.now();
+    let acted = false;
+    for (const d of openDialogs()) {
+      if (now - (d.__qaEventActedAt || 0) < 450) continue;
+      const isSkipModal = dialogTextMatch(d, EVENT_SKIP_DIALOG_RE);
+      const isEnterModal = !isSkipModal && dialogTextMatch(d, EVENT_ENTER_DIALOG_RE);
+      if (!isSkipModal && !isEnterModal) continue;
+
+      const btns = [...d.querySelectorAll("button")].filter(b => visible(b) && !b.disabled);
+      let targetBtn = null;
+      if (isSkipModal) {
+        targetBtn = policy === "accept"
+          ? btns.find(b => /^(취소|닫기)$/.test(cleanText(b)))
+          : (btns.find(b => /^(건너뛰기|스킵)$/.test(cleanText(b))) || btns.find(b => /^확인$/.test(cleanText(b))));
+      } else if (isEnterModal) {
+        targetBtn = policy === "accept"
+          ? btns.find(b => /^(수락|들어가기|확인)$/.test(cleanText(b)))
+          : (btns.find(b => /^(건너뛰기|스킵)$/.test(cleanText(b))) || btns.find(b => /^(취소|닫기)$/.test(cleanText(b))));
+      }
+      if (targetBtn) {
+        d.__qaEventActedAt = now;
+        press(targetBtn);
+        acted = true;
+      }
+    }
+    return acted;
+  }
+  function findInlineEventBanner() {
+    for (const el of document.querySelectorAll("section p,section h2,section h3,section span,div p,div h2,div h3,div span")) {
+      if (el.children.length > 2) continue;
+      const raw = el.textContent;
+      if (!raw || raw.length > 80 || !EVENT_BANNER_RE.test(raw)) continue;
+      if (el.closest("#" + PANEL_ID) || el.closest('[role="dialog"],[role="alertdialog"]') || el.closest(SEL.group)) continue;
+      if (!visible(el)) continue;
+      let box = el.closest("section") || el.parentElement;
+      for (let hop = 0; hop < 6 && box && box !== document.body; hop++, box = box.parentElement) {
+        if (box.querySelector(SEL.group)) break;
+        const btns = [...box.querySelectorAll("button")].filter(b => visible(b) && !b.closest("#" + PANEL_ID));
+        const skipBtn = btns.find(b => /^(건너뛰기|스킵)$/.test(cleanText(b))) || null;
+        const acceptBtn = btns.find(b => /^(수락|들어가기|진입)$/.test(cleanText(b))) || null;
+        if (skipBtn || acceptBtn) return { box, skipBtn, acceptBtn };
+      }
+    }
+    return null;
+  }
+  async function handleInlineEventChoice(n, overridePolicy) {
+    if (abort || state !== "running") return "";
+    const policy = effectiveEventPolicy(overridePolicy);
+    const labelTurn = typeof n === "number" ? `${n + 1}턴 · ` : "";
+    let handled = "";
+
+    if (dismissEventDialogs(policy)) {
+      handled = policy;
+      await sleep(250);
+    }
+    const found = findInlineEventBanner();
+    if (!found) return handled;
+
+    if (policy === "accept") {
+      setStatus(`${labelTurn}새 이벤트 수락하는 중`, "#fbbf24");
+      const t0 = Date.now();
+      let btn = found.acceptBtn;
+      while (Date.now() - t0 < 4000 && !abort && state === "running") {
+        const cur = findInlineEventBanner();
+        if (!cur) return "accept";
+        btn = cur.acceptBtn;
+        if (btn && !btn.disabled) break;
+        await sleep(150);
+      }
+      if (btn && !btn.disabled && !abort && state === "running") {
+        const beforeAccept = groupIds();
+        press(btn);
+        handled = "accept";
+        const w0 = Date.now();
+        while (Date.now() - w0 < 4500 && !abort && state === "running") {
+          dismissEventDialogs("accept");
+          await sleep(150);
+          if (!findInlineEventBanner() && !hasOpenEventDialog()) break;
+        }
+        let streamSeen = false;
+        const s0 = Date.now();
+        while (Date.now() - s0 < 3000 && !abort && state === "running") {
+          if (isGenerating() || [...document.querySelectorAll(SEL.group)].some(g => !beforeAccept.has(g.getAttribute("data-message-group-id")))) {
+            streamSeen = true;
+            break;
+          }
+          await sleep(200);
+        }
+        if (streamSeen) {
+          setStatus(`${labelTurn}이벤트 연출·응답 마무리 기다리는 중`, "#c4b5fd");
+          const settleMs = Math.max(3, cfg.settle) * 1000;
+          let lastSnap = "", lastChange = Date.now();
+          const e0 = Date.now();
+          while (Date.now() - e0 < cfg.timeout * 1000 && !abort && state === "running") {
+            const la = latestAnswer();
+            const snap = `${groupIds().size}:${la ? bodyOf(la).length : 0}`;
+            if (snap !== lastSnap) { lastSnap = snap; lastChange = Date.now(); }
+            if (!isGenerating() && Date.now() - lastChange >= settleMs) break;
+            await sleep(300);
+          }
+        }
+        await sleep(200);
+      }
+      return handled;
+    }
+
+    setStatus(`${labelTurn}이벤트 배너 건너뛰는 중`, "#fbbf24");
+    const t0 = Date.now();
+    let btn = found.skipBtn;
+    while (Date.now() - t0 < 4000 && !abort && state === "running") {
+      const cur = findInlineEventBanner();
+      if (!cur) return "skip";
+      btn = cur.skipBtn;
+      if (btn && !btn.disabled) break;
+      await sleep(150);
+    }
+    if (btn && !btn.disabled && !abort && state === "running") {
+      press(btn);
+      handled = "skip";
+      const w0 = Date.now();
+      let retriedBanner = false;
+      while (Date.now() - w0 < 4500 && !abort && state === "running") {
+        dismissEventDialogs("skip");
+        await sleep(150);
+        const stillBanner = findInlineEventBanner();
+        const stillDialog = hasOpenEventDialog();
+        if (!stillBanner && !stillDialog) break;
+        if (!retriedBanner && Date.now() - w0 >= 1600 && stillBanner && !stillDialog && stillBanner.skipBtn && !stillBanner.skipBtn.disabled) {
+          retriedBanner = true;
+          press(stillBanner.skipBtn);
+        }
+      }
+      await sleep(200);
+    }
+    return handled;
+  }
+
   // 전송 버튼을 누른 뒤 실제로 나갔는지 본다: 새 메시지 묶음·생성 시작·입력칸 비워짐으로 확인하고 안 나갔으면 재시도.
   async function confirmSent(editor, before, sentText = "") {
     const hasNewGroup = () => [...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id")));
-    for (let k = 0; k < 2; k++) {
+    for (let k = 0; k < 3; k++) {
+      let dismissedPopup = false;
       for (let i = 0; i < 20; i++) {          // 약 5초
+        if (dismissEventDialogs()) dismissedPopup = true;
         await sleep(250);
         if (hasNewGroup() || isGenerating()) return true;
         if (isEmpty(editor)) {
           await sleep(350);
           if (hasNewGroup() || isGenerating() || isEmpty(editor)) return true;
         }
+        if (dismissedPopup && i >= 6 && !hasNewGroup() && !isGenerating() && !hasOpenEventDialog()) break;
       }
+      if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice();
+      if (hasNewGroup() || isGenerating()) return true;
       if (isEmpty(editor) && sentText) insertText(editor, sentText);
       await sleep(120);
       const b = await waitForSendButton(editor, 1500);
@@ -699,19 +876,40 @@
       .filter(b => b && visible(b) && !b.disabled && cleanText(b).length > 0 && !b.closest(SEL.group));
   }
   async function clickBubble(n, how) {
-    const list = suggestionBubbles();
+    if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
+    let list = suggestionBubbles();
     if (!list.length) return null;
-    const b = list[Math.floor(Math.random() * list.length)];
+    let b = list[Math.floor(Math.random() * list.length)];
     const text = cleanText(b);
     await typeDelay(text, n);                       // 사람처럼: 고르고 누르기 전 잠깐
+    if (abort || state !== "running") return { ok: false, error: "정지됨" };
+    if (findInlineEventBanner() || hasOpenEventDialog()) {
+      await handleInlineEventChoice(n);
+      list = suggestionBubbles();
+      b = list.find(x => cleanText(x) === text) || list[0] || null;
+      if (!b) return { ok: true, autoSent: false, needInsert: true, text, how: `${how} (이벤트 처리 후 입력)` };
+    }
     const before = groupIds();
     setStatus(`${n + 1}턴 · 추천 ${list.length}개 중 하나 고름`, "#c4b5fd");
     press(b);
-    for (let i = 0; i < 40; i++) {                  // 보통 바로 전송된다
+    let popupDismissedAt = 0, retriedClick = false;
+    for (let i = 0; i < 45; i++) {                  // 보통 바로 전송된다
+      if (dismissEventDialogs() && !popupDismissedAt) popupDismissedAt = Date.now();
       await sleep(150);
-      if ([...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id"))))
+      if ([...document.querySelectorAll(SEL.group)].some(g => !before.has(g.getAttribute("data-message-group-id"))) || isGenerating())
         return { ok: true, autoSent: true, text, how: `${how} ${list.length}개 중 1` };
       if (cleanText(getEditor())) return { ok: true, autoSent: false, text: cleanText(getEditor()), how: `${how} ${list.length}개 중 1 (입력칸)` };
+      if (popupDismissedAt && !retriedClick && Date.now() - popupDismissedAt >= 750 && !hasOpenEventDialog()) {
+        retriedClick = true;
+        if (findInlineEventBanner()) await handleInlineEventChoice(n);
+        const again = suggestionBubbles();
+        const same = again.find(x => cleanText(x) === text) || (b.isConnected && visible(b) && !b.disabled ? b : again[0]);
+        if (same) press(same);
+        else return { ok: true, autoSent: false, needInsert: true, text, how: `${how} ${list.length}개 중 1 (이벤트 건너뛰기 후 입력)` };
+      }
+    }
+    if (popupDismissedAt) {
+      return { ok: true, autoSent: false, needInsert: true, text, how: `${how} ${list.length}개 중 1 (이벤트 건너뛰기 후 입력)` };
     }
     return { ok: false, error: "추천 말풍선을 눌렀는데 전송이 안 됨" };
   }
@@ -733,22 +931,30 @@
   const pickOne = a => a[Math.floor(Math.random() * a.length)];
 
   async function useSuggestion(editor, n, limit = 60000) {
+    if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
     setStatus(`${n + 1}턴 · 추천답변 기다리는 중`, "#c4b5fd");
     const t0 = Date.now();
     // 1) 자동 추천: 응답이 끝나고 몇 초 안에 원문(또는 화면 말풍선)에 생긴다
     let chips = await chipsFromApi();
     while (!abort && state === "running" && !chips.length && !suggestionBubbles().length && Date.now() - t0 < 6000) {
+      if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
       await sleep(1200); chips = await chipsFromApi();
     }
     if (chips.length) return { ok: true, autoSent: false, needInsert: true, text: pickOne(chips), how: `자동 추천 ${chips.length}개 중 1` };
     if (suggestionBubbles().length) { const r = await clickBubble(n, "자동 추천"); if (r) return r; }
 
     // 2) 자동 추천이 없으면 추천답변 버튼 → 원문 또는 말풍선에 뜨길 기다린다
+    if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
     let sb = getSuggestButton();
     if (sb && !sb.disabled) { setStatus(`${n + 1}턴 · 추천답변 받는 중`, "#c4b5fd"); press(sb); }
     let lastApi = 0, lastTxt = "", lastChange = Date.now();
     while (!abort && state === "running" && Date.now() - t0 < limit) {
       await sleep(250);
+      if (findInlineEventBanner() || hasOpenEventDialog()) {
+        await handleInlineEventChoice(n);
+        sb = getSuggestButton();
+        if (sb && !sb.disabled && !suggestionBubbles().length) press(sb);
+      }
       if (Date.now() - lastApi > 2000) {
         lastApi = Date.now(); chips = await chipsFromApi();
         if (chips.length) return { ok: true, autoSent: false, needInsert: true, text: pickOne(chips), how: `추천답변 버튼 → ${chips.length}개 중 1` };
@@ -893,6 +1099,9 @@
     // 이전 턴 스트리밍 마무리가 덜 끝났으면 잠깐 기다린다.
     const preWait = Date.now();
     while (isGenerating() && Date.now() - preWait < 8000 && !abort && state === "running") await sleep(250);
+    await waitVisible();
+    if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+    const preEvent = await handleInlineEventChoice(n, mode === "재생성" ? "skip" : null);
 
     const editor = getEditor();
     if (!editor) return { ok: false, error: "입력칸 못 찾음" };
@@ -950,6 +1159,7 @@
           await typeDelay(text, n);
           await waitVisible();
           if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+          if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
           if (r.needInsert) {
             setStatus(`${n + 1}턴 · 보내는 중`, "#7dd3fc");
             if (!isEmpty(editor)) clearEditor(editor);
@@ -987,10 +1197,12 @@
 
     if (!plainSend) { /* 이미 전송됨 */ }
     else if (isShortcut(text)) {
+      if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
       const { name, arg } = splitShortcut(text);
       setStatus(`${n + 1}턴 · 단축어 /${name}`, "#c4b5fd");
       const r = await sendShortcut(editor, name, arg);
       if (!r.ok) return { ok: false, error: r.error };
+      if (!r.autoSent && !(await confirmSent(editor, before, ""))) return { ok: false, error: `단축어 /${name} 전송 안 됨` };
       if (arg && !r.argAttached) note = "인자 미부착(고르자마자 전송됨)";
       if (!r.found) note = (note ? note + " · " : "") + "메뉴 항목 못 찾아 Enter 로 선택";
     } else {
@@ -998,6 +1210,7 @@
       await typeDelay(text, n);
       await waitVisible();
       if (abort || state !== "running") return { ok: false, aborted: true, error: "정지됨" };
+      if (findInlineEventBanner() || hasOpenEventDialog()) await handleInlineEventChoice(n);
       if (!insertText(editor, text)) return { ok: false, error: "입력 실패" };
       await sleep(200);
       const btn = await waitForSendButton(editor);
@@ -1174,6 +1387,7 @@
 
     if (grow?.hit) how += mode === "재생성" ? " · 같은 자리에서 바뀜" : " · 기존 응답에 이어 붙음";
     if (mixed) how = "섞기 · " + how;
+    if (preEvent) how = (preEvent === "accept" ? "이벤트 수락" : "이벤트 건너뛰기") + (how ? " · " + how : "");
 
     const rendered = target ? bodyOf(target) : "";
     let source = "DOM", content = rendered, matched = "", note2 = "", doneBy = domDoneBy || apiBy || "timeout";
@@ -1613,6 +1827,14 @@
         <p class="meta" id="meta">시나리오를 고르면 여기에 내용이 보여요.</p>
       </section>
 
+      <div class="list">
+        <div class="row"><span class="k">이벤트가 뜨면<small>새 이벤트 배너·건너뛰기 확인 창 자동 처리</small></span>
+          <div class="seg mini" id="event-policy" style="width:124px">
+            <button data-event="skip" aria-pressed="true" title="새 이벤트 배너와 '이벤트를 건너뛸까요?' 확인 창을 자동으로 건너뛰어요">건너뛰기</button>
+            <button data-event="accept" aria-pressed="false" title="새 이벤트가 뜨면 '수락'을 눌러 이벤트에 들어가요">수락</button>
+          </div></div>
+      </div>
+
       <div>
         <div class="label">사람처럼</div>
         <div class="list">
@@ -1743,6 +1965,13 @@
   };
   $("#n").addEventListener("input", () => { const v = parseFloat($("#n").value); if (v > 0 && LIMIT_UI[limitKind]) limitVals[limitKind] = v; });
 
+  // 이벤트 자동 처리 방식 (기본: 건너뛰기)
+  const renderEventPolicy = () => pressSeg($("#event-policy"), "event", eventPolicy);
+  $("#event-policy").onclick = e => {
+    const b = e.target.closest("button[data-event]"); if (!b) return;
+    eventPolicy = b.dataset.event; renderEventPolicy(); saveUi();
+  };
+
   // 사람처럼 스위치
   for (const cb of shadow.querySelectorAll("input[data-human]")) {
     cb.addEventListener("change", () => { human[cb.dataset.human] = cb.checked; saveUi(); });
@@ -1753,7 +1982,7 @@
     try { chrome.runtime.sendMessage({ type: "CRACK_QA_DETACH" }); } catch (_) {}
   };
   const UI_KEY = "crack_qa_ui";
-  function saveUi() { try { chrome.storage.local.set({ [UI_KEY]: { human, limitKind, limitVals, freeMode } }); } catch (_) {} }
+  function saveUi() { try { chrome.storage.local.set({ [UI_KEY]: { human, limitKind, limitVals, freeMode, eventPolicy } }); } catch (_) {} }
 
   // 자유 진행: 방식·멈추는 기준·간격으로 턴 목록을 만든다. 작품 설정은 고른 시나리오에서 빌린다.
   function prepareFree() {
@@ -2074,6 +2303,7 @@
       `${turns.length}턴`,
       cfg.hud.length ? `HUD ${cfg.hud.length}칸` : "HUD 이름 없음",
       cfg.watch.length ? `감시 단어 ${cfg.watch.length}개` : null,
+      cfg.event ? `이벤트 ${cfg.event === "accept" ? "수락" : "건너뛰기"}(@event)` : null,
       gapLabel()
     ].filter(Boolean).join(" · ");
     metaEl.innerHTML = `<b>${escHtml(cfg.name)}</b> · ${escHtml(cfg.model || "모델 미지정")}<br>${bits}` +
@@ -2123,7 +2353,7 @@
   };
 
   document.addEventListener("keydown", ev => { if (ev.key === "Escape" && ev.isTrusted && busy()) stopAll(); });
-  applyTheme(); applyFold(); renderTabs(); renderLimit(); renderHuman(); prepareFree(); renderControls();
+  applyTheme(); applyFold(); renderTabs(); renderLimit(); renderHuman(); renderEventPolicy(); prepareFree(); renderControls();
   try {
     chrome.storage.local.get(UI_KEY).then(r => {
       const u = r?.[UI_KEY]; if (!u || busy()) return;
@@ -2131,7 +2361,8 @@
       if (u.limitVals) Object.assign(limitVals, u.limitVals);
       if (u.limitKind) limitKind = u.limitKind;
       if (u.freeMode && MODES[u.freeMode]) freeMode = u.freeMode;
-      renderTabs(); renderLimit(); renderHuman(); if (tab === "free") { prepareFree(); renderControls(); }
+      if (u.eventPolicy === "skip" || u.eventPolicy === "accept") eventPolicy = u.eventPolicy;
+      renderTabs(); renderLimit(); renderHuman(); renderEventPolicy(); if (tab === "free") { prepareFree(); renderControls(); }
     });
   } catch (_) {}
   Store.all().then(a => { fillPicker(a); if (tab === "free") { prepareFree(); renderControls(); } });
@@ -2165,6 +2396,7 @@
   let lastCancel = 0;
   function autoCancel() {
     if (!panel.isConnected) return;
+    if (state === "running" && !abort) dismissEventDialogs();
     const now = Date.now(); if (now - lastCancel < 500) return;
     for (const d of document.querySelectorAll('[role="dialog"][data-state="open"]')) {
       if (![...d.querySelectorAll("h1,h2,h3,p,div")].some(e => (e.textContent || "").trim() === "생성을 중단하시겠어요?")) continue;
