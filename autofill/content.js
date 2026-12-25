@@ -4350,15 +4350,16 @@
       .find((b) => /미디어\s*업로드/.test(norm(b.textContent))) || null;
   }
 
-  function findEventMediaUploadModal() {
+  function findEventMediaUploadModal(excludeCard = null) {
+    const isExcluded = (el) => Boolean(excludeCard && el && (excludeCard.contains(el) || el.contains(excludeCard)));
     const titles = deepestExactNodesIn(document, "미디어 업로드")
-      .filter((el) => !el.closest("button,[role='button'],#crack-txt-autofill-overlay-v20"));
+      .filter((el) => !el.closest("button,[role='button'],#crack-txt-autofill-overlay-v20") && (!excludeCard || !excludeCard.contains(el)));
     for (const t of titles) {
       const dlg = t.closest("[role='dialog']");
-      if (dlg && visible(dlg)) return dlg;
+      if (dlg && visible(dlg) && !isExcluded(dlg)) return dlg;
       let box = t.parentElement;
       for (let d = 0; box && d < 8; d++, box = box.parentElement) {
-        if (!visible(box)) continue;
+        if (!visible(box) || isExcluded(box)) continue;
         const r = box.getBoundingClientRect();
         const txt = norm(box.textContent);
         if (r.width >= 320 && r.height >= 180 && txt.includes("이미지") && txt.includes("영상")) {
@@ -4367,6 +4368,7 @@
       }
     }
     return visibleDialogs().find((d) => {
+      if (isExcluded(d)) return false;
       const txt = norm(d.textContent);
       return txt.includes("미디어 업로드") && txt.includes("이미지") && txt.includes("영상");
     }) || null;
@@ -4420,11 +4422,11 @@
     if (!uploadBtn) throw new Error(`${itemLabel}: ‘연출 → 미디어 업로드’ 버튼을 찾지 못했습니다.`);
 
     await click(uploadBtn, 220);
-    let modal = await waitFor(findEventMediaUploadModal, 2400, 70);
+    let modal = await waitFor(() => findEventMediaUploadModal(card), 2400, 70);
     if (!modal) {
       if (uploadBtn instanceof HTMLButtonElement) await directMainButtonClick(uploadBtn);
       else try { HTMLElement.prototype.click.call(uploadBtn); } catch (_) {}
-      modal = await waitFor(findEventMediaUploadModal, 2800, 70);
+      modal = await waitFor(() => findEventMediaUploadModal(card), 2800, 70);
     }
     if (!modal) throw new Error(`${itemLabel}: ‘미디어 업로드’ 선택 창이 열리지 않았습니다.`);
 
@@ -4468,7 +4470,7 @@
       }
 
       // 1) 열린 모달/다이얼로그 안에 [삽입]/[확인]/[적용]/[완료] 버튼이 활성화됐으면 클릭
-      const openModal = findEventMediaUploadModal() || visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
+      const openModal = findEventMediaUploadModal(card) || visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
       if (openModal && Date.now() - clickedActionAt > 650) {
         const altInput = all("input:not([type='file']):not([type='hidden']),textarea", openModal)
           .filter(visible)
@@ -4507,15 +4509,22 @@
         continue;
       }
 
-      // 3) 영상·사운드(또는 본문 외 첨부형 미디어)는 모달이 닫히고 업로드 중 표시가 사라진 뒤 첨부 요소가 보이면 완료
-      if ((kind === "video" || kind === "audio") && !findEventMediaUploadModal() && Date.now() - startedAt > 700) {
-        const busyInCard = all("[aria-busy='true'],[role='progressbar']", card).some(visible) ||
-          textContaining("업로드 중", card).length > 0;
-        if (!busyInCard) {
+      // 3) 영상·사운드(또는 본문 외 첨부형 미디어) 완료 판정:
+      //    크랙은 업로드 완료 후에도 카드 내부에 [role='progressbar']가 남아 있을 수 있으므로
+      //    파일명 + '영상 · 0:05 · 2MB' 메타(또는 '미디어 설명 프롬프트*' 필수 전환)가 뜨면 즉시 통과!
+      if ((kind === "video" || kind === "audio") && !findEventMediaUploadModal(card) && Date.now() - startedAt > 500) {
+        const cardText = norm(card.textContent);
+        const hasUploadingWord = textContaining("업로드 중", card).length > 0 || /\b업로드\s*중\b/.test(cardText);
+        if (!hasUploadingWord) {
+          const hasFileChip = cardText.includes(norm(mediaMeta.name));
+          const hasDurationMeta = /(?:영상|사운드|비디오|오디오)\s*·\s*\d+:\d{2}/.test(cardText);
+          const hasRequiredMediaPrompt = all("label,span,div,p", card).some((el) =>
+            visible(el) && /^미디어\s*설명\s*프롬프트\s*\*$/.test(norm(el.textContent))
+          );
           const hasMediaAttachment = Boolean(insertedMarkdown) ||
+            (hasFileChip && (hasDurationMeta || hasRequiredMediaPrompt)) ||
             all("video,audio", card).length > 0 ||
-            textContaining(mediaMeta.name, card).length > 0 ||
-            sectionBtns.some((b) => !/미디어\s*업로드/.test(norm(b.textContent)));
+            (hasFileChip && Date.now() - startedAt > 2200);
           if (hasMediaAttachment) {
             completed = true;
             break;
@@ -4525,8 +4534,8 @@
     }
 
     if (!completed && !insertedMarkdown) {
-      if (findEventMediaUploadModal()) {
-        const cancel = findButtonText("취소", findEventMediaUploadModal());
+      if (findEventMediaUploadModal(card)) {
+        const cancel = findButtonText("취소", findEventMediaUploadModal(card));
         if (cancel) await clickPopupElementAtPoint(cancel, 100);
       }
       throw new Error(`${itemLabel}: 연출 미디어(${mediaMeta.name}) 업로드·삽입 결과를 확인하지 못했습니다.`);
