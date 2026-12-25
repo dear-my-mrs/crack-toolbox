@@ -3115,6 +3115,8 @@
 
   function isEventHeaderIconAction(btn) {
     if (!visible(btn) || isSwitchElement(btn) || btn.querySelector?.("input[type='checkbox']")) return false;
+    const ariaAndTitle = `${btn.getAttribute("aria-label") || ""} ${btn.title || ""}`.trim();
+    if (/(?:영상|사운드|오디오|미디어|이미지|파일)\s*(?:재생|일시\s*정지|정지|삭제|제거|미리보기)|play|pause|mute|volume/i.test(ariaAndTitle)) return false;
     const r = btn.getBoundingClientRect();
     if (r.width < 14 || r.width > 62 || r.height < 14 || r.height > 62) return false;
     if (btn.querySelector("svg")) return true;
@@ -3169,12 +3171,23 @@
     };
 
     // 1순위: 이벤트 구역(소개 문구 아래 ~ '+ 이벤트 추가' 위) 안의 모든 카드 헤더 행(펼침·접힘 공통, DnD 종류 무관)
+    // 주의: 연출 구역 안의 업로드된 영상/사운드 칩(우측에 '영상 재생'·'영상 삭제' 아이콘 2개 배치)을 카드 헤더로 오인하지 않도록 제외!
+    const expandedRootsForFilter = eventExpandedCardRoots();
     const rawHeaderRows = all("div,header,section")
       .filter((el) => bounds.contains(el))
       .filter((el) => {
         const r = el.getBoundingClientRect();
         if (r.width < 260 || r.height < 26 || r.height > 148) return false;
+        const txt = norm(el.textContent);
+        if (/\.(?:mp4|webm|mov|mp3|wav|m4a)\b|(?:영상|사운드)\s*·\s*\d+:\d{2}/i.test(txt)) return false;
         if (exactText("발생 조건", el).length && exactText("이벤트 프롬프트", el).length) return false;
+        for (const exp of expandedRootsForFilter) {
+          if (!exp.contains(el)) continue;
+          const nameLbl = exactText("이벤트 이름", exp)[0];
+          if (nameLbl && (nameLbl === el || nameLbl.contains(el) || Boolean(nameLbl.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))) {
+            return false;
+          }
+        }
         const rightIcons = all("button,[role='button']", el)
           .filter(isEventHeaderIconAction)
           .filter((b) => b.getBoundingClientRect().left >= r.left + r.width * 0.52);

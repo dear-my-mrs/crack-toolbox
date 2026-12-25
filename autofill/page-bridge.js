@@ -18,6 +18,11 @@
   HTMLInputElement.prototype.click = function (...args) {
     if (this.type === "file" && Date.now() < armedUntil) {
       armedUntil = 0;
+      if (!this.isConnected && document.body) {
+        this.style.display = "none";
+        this.dataset.crackTxtTempAttached = "1";
+        document.body.appendChild(this);
+      }
       this.dataset.crackTxtCapturedFileInput = "1";
       window.postMessage({ type: "CRACK_TXT_FILE_INPUT_CAPTURED_V2" }, "*");
       return;
