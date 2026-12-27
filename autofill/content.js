@@ -48,7 +48,7 @@
 
   function directMainButtonClick(button) {
     return new Promise((resolve) => {
-      if (!(button instanceof HTMLButtonElement)) return resolve(false);
+      if (!(button instanceof HTMLButtonElement) || isDraftOrTopActionHeader(button)) return resolve(false);
       const requestId = `direct-click-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       const token = `crack-${Date.now()}-${Math.random().toString(36).slice(2)}`;
       button.dataset.crackTxtDirectClickToken = token;
@@ -132,23 +132,159 @@
     return null;
   }
 
+  function builderTopActionBarRoots() {
+    const roots = new Set();
+    const climbTopBar = (seed) => {
+      let best = seed;
+      let p = seed.parentElement;
+      for (let d = 0; p && p !== document.body && p !== document.documentElement && d < 7; d++, p = p.parentElement) {
+        if (p.closest("[role='dialog'],[role='alertdialog'],#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) break;
+        if (p.querySelector("fieldset") || p.querySelector("a[href*='step=']")) break;
+        const pr = p.getBoundingClientRect();
+        if (pr.height > 120) break;
+        best = p;
+      }
+      return best;
+    };
+
+    for (const b of all("button,[role='button']")) {
+      if (!visible(b) || b.closest("[role='dialog'],[role='alertdialog'],fieldset,#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) continue;
+      const r = b.getBoundingClientRect();
+      if (r.height > 72) continue;
+      const txt = norm(b.textContent);
+      const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""} ${txt}`;
+      if (/임시\s*저장/.test(label) || (r.top < 110 && /^(수정|등록)$/.test(txt))) {
+        roots.add(climbTopBar(b));
+      }
+    }
+
+    for (const bar of all("header,div")) {
+      if (!visible(bar) || bar.closest("[role='dialog'],[role='alertdialog'],#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) continue;
+      const st = getComputedStyle(bar);
+      if (st.position !== "fixed" && st.position !== "sticky") continue;
+      const r = bar.getBoundingClientRect();
+      if (r.top > 12 || r.height < 28 || r.height > 110 || r.width < innerWidth * 0.45) continue;
+      if (bar.querySelector("fieldset") || bar.querySelector("a[href*='step=']")) continue;
+      roots.add(bar);
+    }
+    return [...roots];
+  }
+
+  function builderStepBarRoots() {
+    const roots = new Set();
+    const stepLinks = all("a[href*='step=']").filter(visible);
+    for (const link of stepLinks.slice(0, 3)) {
+      let best = link;
+      let p = link.parentElement;
+      for (let d = 0; p && p !== document.body && p !== document.documentElement && d < 6; d++, p = p.parentElement) {
+        if (p.querySelector("fieldset")) break;
+        const pr = p.getBoundingClientRect();
+        if (pr.height > 110) break;
+        best = p;
+      }
+      roots.add(best);
+    }
+    return [...roots];
+  }
+
+  function isDraftOrTopActionHeader(el) {
+    if (!(el instanceof Element)) return false;
+    const ctrl = el.closest("button,[role='button'],a,label") || el;
+    const cr = ctrl.getBoundingClientRect();
+    if (cr.height <= 80) {
+      const label = `${ctrl.getAttribute("aria-label") || ""} ${ctrl.getAttribute("title") || ""} ${norm(ctrl.textContent).slice(0, 48)}`;
+      if (/임시\s*저장/.test(label)) return true;
+    }
+    for (const root of builderTopActionBarRoots()) {
+      if (root === el || root.contains(el)) return true;
+    }
+    return false;
+  }
+
+  function isBuilderTopChromeOrDraft(el) {
+    if (!(el instanceof Element)) return false;
+    if (isDraftOrTopActionHeader(el)) return true;
+    if (el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,header,nav,[role='tablist'],a[href*='step=']")) return true;
+    for (const root of builderStepBarRoots()) {
+      if (root === el || root.contains(el)) return true;
+    }
+    return false;
+  }
+
+  function stickyTopChromeBottom() {
+    let bottom = 0;
+    const bars = [
+      ...builderTopActionBarRoots(),
+      ...builderStepBarRoots(),
+      ...all("header,nav,[role='tablist']").filter((el) => visible(el) && !el.querySelector("fieldset")),
+    ];
+    for (const bar of bars) {
+      const r = bar.getBoundingClientRect();
+      if (r.top <= 140 && r.bottom > bottom && r.bottom <= 220) bottom = r.bottom;
+    }
+    return bottom;
+  }
+
   async function click(el, delay = 180) {
     assertRunning();
-    if (!el) return false;
-    el.scrollIntoView({ block: "center", inline: "nearest" });
+    if (!el || isDraftOrTopActionHeader(el)) return false;
+    try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
+    catch (_) { el.scrollIntoView({ block: "center", inline: "nearest" }); }
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     await sleep(60);
     const box = document.getElementById("crack-txt-autofill-overlay-v20");
+    const dearestBox = document.getElementById("crack-dearest-auto-panel");
     const previousVisibility = box?.style.visibility || "";
+    const previousDearestVis = dearestBox?.style.visibility || "";
     if (box) box.style.visibility = "hidden";
+    if (dearestBox) dearestBox.style.visibility = "hidden";
     try {
-      const r = el.getBoundingClientRect();
+      let r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
-      const x = Math.max(1, Math.min(innerWidth - 2, r.left + r.width / 2));
-      const y = Math.max(1, Math.min(innerHeight - 2, r.top + r.height / 2));
-      await trustedPointClick(x, y);
+      let x = Math.max(1, Math.min(innerWidth - 2, r.left + r.width / 2));
+      let y = Math.max(1, Math.min(innerHeight - 2, r.top + r.height / 2));
+      const targetIsStepTab = !isDraftOrTopActionHeader(el) && isBuilderTopChromeOrDraft(el);
+      const isBlockedByTopChrome = (hitEl) => {
+        if (!hitEl || el === hitEl || el.contains(hitEl) || hitEl.contains(el)) return false;
+        return targetIsStepTab ? isDraftOrTopActionHeader(hitEl) : isBuilderTopChromeOrDraft(hitEl);
+      };
+      let hit = document.elementFromPoint(x, y);
+      if (isBlockedByTopChrome(hit)) {
+        const safeTop = Math.max(116, stickyTopChromeBottom() + 24);
+        if (r.top < safeTop) {
+          let scroller = el.parentElement;
+          let adjusted = false;
+          while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+            const st = getComputedStyle(scroller);
+            if (/auto|scroll|overlay/.test(st.overflowY) && scroller.scrollHeight > scroller.clientHeight + 4 && scroller.scrollTop > 0) {
+              scroller.scrollTop = Math.max(0, scroller.scrollTop - (safeTop - r.top));
+              adjusted = true;
+              break;
+            }
+            scroller = scroller.parentElement;
+          }
+          if (!adjusted && window.scrollY > 0) {
+            window.scrollBy(0, -(safeTop - r.top));
+          }
+          await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+          await sleep(40);
+          r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          x = Math.max(1, Math.min(innerWidth - 2, r.left + r.width / 2));
+          y = Math.max(1, Math.min(innerHeight - 2, r.top + r.height / 2));
+          hit = document.elementFromPoint(x, y);
+        }
+      }
+      if (isBlockedByTopChrome(hit)) {
+        if (!(el instanceof HTMLButtonElement && await directMainButtonClick(el))) {
+          nativeTabClick(el);
+        }
+      } else {
+        await trustedPointClick(x, y);
+      }
     } finally {
       if (box) box.style.visibility = previousVisibility;
+      if (dearestBox) dearestBox.style.visibility = previousDearestVis;
     }
     await sleep(delay);
     return true;
@@ -373,8 +509,10 @@
   }
 
   function markerVisible(markerText) {
+    if (typeof markerText === "function") return Boolean(markerText());
     if (!markerText) return true;
     return textContaining(markerText).some((el) => {
+      if (isBuilderTopChromeOrDraft(el)) return false;
       if (el.closest("a[href*='step='],[role='tablist'],[role='tab'],#crack-txt-autofill-overlay-v20")) return false;
       if (isChatPreviewElement(el)) return false;
       const r = el.getBoundingClientRect();
@@ -2939,11 +3077,16 @@
   }
 
   function eventPageHeading() {
-    return exactText("이벤트 설정").find((el) =>
+    const headings = exactText("이벤트 설정").filter((el) =>
+      !isBuilderTopChromeOrDraft(el) &&
       !el.closest("a[href],[role='tab'],[role='tablist'],#crack-txt-autofill-overlay-v20") &&
-      !isChatPreviewElement(el) &&
-      el.getBoundingClientRect().top > 40
-    ) || textContaining("오른쪽 토글로 켜고 끌 수 있어요")[0] || null;
+      !isChatPreviewElement(el)
+    );
+    const inForm = headings.find((el) => el.closest("fieldset,form,main"));
+    return inForm ||
+      headings[0] ||
+      textContaining("오른쪽 토글로 켜고 끌 수 있어요").find((el) => !isBuilderTopChromeOrDraft(el) && !isChatPreviewElement(el)) ||
+      null;
   }
 
   function eventMasterSwitch() {
@@ -2970,40 +3113,74 @@
       }
     }
 
+    const addBtn = findEventAddButton();
+    const firstCard = expanded[0] || null;
     const candidates = [];
     const seenClick = new Set();
     for (const node of all(SWITCH_SELECTOR)) {
       const ctrl = resolveSwitchControl(node);
       if (!ctrl || cardClickEls.has(ctrl.clickEl) || cardStateEls.has(ctrl.stateEl)) continue;
+      if (isBuilderTopChromeOrDraft(ctrl.clickEl) || isBuilderTopChromeOrDraft(ctrl.stateEl)) continue;
+      if (isChatPreviewElement(ctrl.clickEl)) continue;
       if (ctrl.clickEl.closest("a[href],[role='tab'],[role='tablist']")) continue;
+      if (firstCard && (firstCard.contains(ctrl.clickEl) || Boolean(firstCard.compareDocumentPosition(ctrl.clickEl) & Node.DOCUMENT_POSITION_FOLLOWING))) continue;
+      if (addBtn && (addBtn === ctrl.clickEl || Boolean(addBtn.compareDocumentPosition(ctrl.clickEl) & Node.DOCUMENT_POSITION_FOLLOWING))) continue;
       if (seenClick.has(ctrl.clickEl)) continue;
       seenClick.add(ctrl.clickEl);
-      candidates.push(ctrl);
+      candidates.push({ ...ctrl, isSemanticSwitch: true });
     }
 
     const heading = eventPageHeading();
     if (heading) {
+      // 1순위: 제목('이벤트 설정')과 같은 헤더 블록 안의 시맨틱 스위치 (스크롤 위치 무관)
+      let hBox = heading.parentElement;
+      for (let d = 0; hBox && hBox !== document.body && d < 5; d++, hBox = hBox.parentElement) {
+        if (firstCard && hBox.contains(firstCard)) break;
+        if (addBtn && hBox.contains(addBtn)) break;
+        if (isDraftOrTopActionHeader(hBox)) break;
+        const inBox = candidates.filter((ctrl) => hBox.contains(ctrl.clickEl));
+        if (inBox.length === 1) return inBox[0];
+      }
+
       const hr = heading.getBoundingClientRect();
       const near = candidates
         .map((ctrl) => ({ ctrl, dy: Math.abs(ctrl.clickEl.getBoundingClientRect().top - hr.top) }))
-        .filter(({ dy }) => dy <= 160)
+        .filter(({ dy }) => dy <= 150)
         .sort((a, b) => a.dy - b.dy);
       if (near[0]) return near[0].ctrl;
 
-      // 폴백: role="switch" 없는 커스텀 알약 토글 버튼이 제목 오른쪽에 배치된 경우
-      const pillFallback = all("button,[role='button'],label")
-        .filter(visible)
-        .filter((el) => !el.closest("a[href],[role='tab'],[role='tablist'],#crack-txt-autofill-overlay-v20") && !isChatPreviewElement(el))
-        .filter((el) => !cardClickEls.has(el) && !norm(el.textContent))
-        .filter((el) => {
-          const r = el.getBoundingClientRect();
-          return Math.abs(r.top - hr.top) <= 85 && r.left >= hr.left + 120 && r.width >= 24 && r.width <= 104 && r.height >= 14 && r.height <= 54;
-        })
-        .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0];
-      if (pillFallback) return resolveSwitchControl(pillFallback);
+      // 폴백: 제목과 같은 헤더 블록(높이 ≤ 120px) 안에 있는 커스텀 알약 토글만 허용
+      // (상단 바의 임시저장 목록 아이콘 버튼이나 드롭다운 트리거[aria-haspopup]는 절대 고르지 않음)
+      let rowBox = heading.parentElement;
+      let validRowBox = null;
+      for (let d = 0; rowBox && rowBox !== document.body && d < 4; d++, rowBox = rowBox.parentElement) {
+        if (firstCard && rowBox.contains(firstCard)) break;
+        if (addBtn && rowBox.contains(addBtn)) break;
+        if (isBuilderTopChromeOrDraft(rowBox)) break;
+        if (rowBox.getBoundingClientRect().height > 120) break;
+        validRowBox = rowBox;
+      }
+      if (validRowBox) {
+        const pillFallback = all("button,[role='button'],label", validRowBox)
+          .filter(visible)
+          .filter((el) => !isBuilderTopChromeOrDraft(el) && !isChatPreviewElement(el))
+          .filter((el) => !el.hasAttribute("aria-haspopup"))
+          .filter((el) => !cardClickEls.has(el) && !norm(el.textContent))
+          .filter((el) => {
+            const r = el.getBoundingClientRect();
+            return Math.abs(r.top - hr.top) <= 64 && r.left > hr.right + 12 && r.width >= 28 && r.width <= 96 && r.height >= 14 && r.height <= 44 && r.width >= r.height * 1.15;
+          })
+          .sort((a, b) => b.getBoundingClientRect().left - a.getBoundingClientRect().left)[0];
+        if (pillFallback) {
+          const resolved = resolveSwitchControl(pillFallback);
+          return resolved ? { ...resolved, isSemanticSwitch: false } : null;
+        }
+      }
     }
 
-    return candidates.sort((a, b) => a.clickEl.getBoundingClientRect().top - b.clickEl.getBoundingClientRect().top)[0] || null;
+    const formScope = addBtn?.closest("fieldset,form,main") || document.querySelector("fieldset");
+    const scopedCandidates = formScope ? candidates.filter((ctrl) => formScope.contains(ctrl.clickEl)) : candidates;
+    return scopedCandidates.sort((a, b) => a.clickEl.getBoundingClientRect().top - b.clickEl.getBoundingClientRect().top)[0] || null;
   }
 
   function isEventAddButtonDisabled(btn = findEventAddButton()) {
@@ -3019,13 +3196,14 @@
     const sw = eventMasterSwitch();
     const addBtn = findEventAddButton();
     const hasExpanded = eventExpandedCardRoots().length > 0;
-    if (sw) {
+    if (sw && sw.isSemanticSwitch) {
       if (!isSwitchOn(sw)) return false;
       if (addBtn && isEventAddButtonDisabled(addBtn) && !hasExpanded) return false;
       return true;
     }
     if (hasExpanded) return true;
     if (addBtn && !isEventAddButtonDisabled(addBtn)) return true;
+    if (sw) return isSwitchOn(sw);
     return false;
   }
 
@@ -3096,16 +3274,19 @@
   }
 
   function eventSectionBounds() {
-    const intro = textContaining("설정을 켜면 스탯")[0] ||
-      textContaining("오른쪽 토글로 켜고 끌 수 있어요")[0] ||
-      eventPageHeading();
+    const heading = eventPageHeading();
+    const subtitle = textContaining("오른쪽 토글로 켜고 끌 수 있어요").find((el) => !isBuilderTopChromeOrDraft(el) && !isChatPreviewElement(el)) || null;
+    const intro = heading || subtitle || null;
     const addBtn = findEventAddButton();
+    const formScope = addBtn?.closest("fieldset,form,main") || intro?.closest("fieldset,form,main") || document.querySelector("fieldset");
     return {
       intro,
       addBtn,
       contains(el) {
         if (!(el instanceof HTMLElement) || !el.isConnected || !renderedWithoutViewport(el)) return false;
-        if (el.closest("#crack-txt-autofill-overlay-v20,header,nav,[role='tablist']") || isChatPreviewElement(el)) return false;
+        if (isBuilderTopChromeOrDraft(el) || isChatPreviewElement(el)) return false;
+        if (el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,header,nav,[role='tablist']")) return false;
+        if (formScope && !formScope.contains(el)) return false;
         if (intro && (el === intro || el.contains(intro) || !(intro.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING))) return false;
         if (addBtn && (el === addBtn || el.contains(addBtn) || !(el.compareDocumentPosition(addBtn) & Node.DOCUMENT_POSITION_FOLLOWING))) return false;
         return true;
@@ -3114,14 +3295,14 @@
   }
 
   function isEventHeaderIconAction(btn) {
-    if (!visible(btn) || isSwitchElement(btn) || btn.querySelector?.("input[type='checkbox']")) return false;
+    if (!visible(btn) || isBuilderTopChromeOrDraft(btn) || isSwitchElement(btn) || btn.querySelector?.("input[type='checkbox']")) return false;
     const ariaAndTitle = `${btn.getAttribute("aria-label") || ""} ${btn.title || ""}`.trim();
-    if (/(?:영상|사운드|오디오|미디어|이미지|파일)\s*(?:재생|일시\s*정지|정지|삭제|제거|미리보기)|play|pause|mute|volume/i.test(ariaAndTitle)) return false;
+    if (/(?:영상|사운드|오디오|미디어|이미지|파일)\s*(?:재생|일시\s*정지|정지|삭제|제거|미리보기)|임시\s*저장|목록|play|pause|mute|volume/i.test(ariaAndTitle)) return false;
     const r = btn.getBoundingClientRect();
     if (r.width < 14 || r.width > 62 || r.height < 14 || r.height > 62) return false;
-    if (btn.querySelector("svg")) return true;
     const t = norm(btn.textContent);
-    return !t || /^[⋯…⋮^v∨∧▾▴⌄⌃+-]+$/i.test(t);
+    if (t && !/^[⋯…⋮^v∨∧▾▴⌄⌃+-]+$/i.test(t)) return false;
+    return Boolean(btn.querySelector("svg")) || !t || /^[⋯…⋮^v∨∧▾▴⌄⌃+-]+$/i.test(t);
   }
 
   function eventCardEntries() {
@@ -3472,7 +3653,8 @@
 
   function isValidEventPopupBox(el, card = null) {
     if (!(el instanceof HTMLElement) || !visible(el)) return false;
-    if (el.closest("#crack-txt-autofill-overlay-v20,.react-flow,header,nav,[role='tablist']") || isChatPreviewElement(el)) return false;
+    if (isBuilderTopChromeOrDraft(el)) return false;
+    if (el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,.react-flow,header,nav,[role='tablist']") || isChatPreviewElement(el)) return false;
     if (card && (el === card || el.contains(card))) return false;
     if (exactText("발생 조건", el).length || exactText("이벤트 프롬프트", el).length) return false;
     const r = el.getBoundingClientRect();
@@ -3647,8 +3829,10 @@
       scroller = scroller.parentElement;
     }
     const r = opt.getBoundingClientRect();
-    if (!scrolledInside && (r.top < 12 || r.bottom > innerHeight - 12)) {
-      opt.scrollIntoView({ block: "nearest", inline: "nearest" });
+    const safeTop = Math.max(12, stickyTopChromeBottom() + 12);
+    if (!scrolledInside && (r.top < safeTop || r.bottom > innerHeight - 12)) {
+      try { opt.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
+      catch (_) { opt.scrollIntoView({ block: "center", inline: "nearest" }); }
     }
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
     await sleep(60);
@@ -3656,18 +3840,40 @@
 
   async function clickPopupElementAtPoint(el, delay = 160) {
     assertRunning();
-    if (!el) return false;
+    if (!el || isDraftOrTopActionHeader(el)) return false;
     const box = document.getElementById("crack-txt-autofill-overlay-v20");
+    const dearestBox = document.getElementById("crack-dearest-auto-panel");
     const prev = box?.style.visibility || "";
+    const prevDearest = dearestBox?.style.visibility || "";
     if (box) box.style.visibility = "hidden";
+    if (dearestBox) dearestBox.style.visibility = "hidden";
     try {
-      const r = el.getBoundingClientRect();
+      let r = el.getBoundingClientRect();
       if (r.width <= 0 || r.height <= 0) return false;
-      const x = Math.max(2, Math.min(innerWidth - 3, r.left + r.width / 2));
-      const y = Math.max(2, Math.min(innerHeight - 3, r.top + r.height / 2));
-      await trustedPointClick(x, y);
+      let x = Math.max(2, Math.min(innerWidth - 3, r.left + r.width / 2));
+      let y = Math.max(2, Math.min(innerHeight - 3, r.top + r.height / 2));
+      let hit = document.elementFromPoint(x, y);
+      if (hit && !(el === hit || el.contains(hit) || hit.contains(el)) && isBuilderTopChromeOrDraft(hit)) {
+        try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
+        catch (_) { el.scrollIntoView({ block: "center", inline: "nearest" }); }
+        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+        await sleep(40);
+        r = el.getBoundingClientRect();
+        if (r.width <= 0 || r.height <= 0) return false;
+        x = Math.max(2, Math.min(innerWidth - 3, r.left + r.width / 2));
+        y = Math.max(2, Math.min(innerHeight - 3, r.top + r.height / 2));
+        hit = document.elementFromPoint(x, y);
+      }
+      if (hit && !(el === hit || el.contains(hit) || hit.contains(el)) && isBuilderTopChromeOrDraft(hit)) {
+        if (!(el instanceof HTMLButtonElement && await directMainButtonClick(el))) {
+          nativeTabClick(el);
+        }
+      } else {
+        await trustedPointClick(x, y);
+      }
     } finally {
       if (box) box.style.visibility = prev;
+      if (dearestBox) dearestBox.style.visibility = prevDearest;
     }
     await sleep(delay);
     return true;
@@ -3814,9 +4020,9 @@
     const beforeFloating = new Set(all("div,ul,section,[role='menu'],[role='listbox']").filter(visible));
     const findDeleteItem = () => {
       const menus = [
-        ...all("[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-floating-ui-portal] > *,[data-slot*='menu'],[data-slot*='popover']").filter(visible),
-        ...all("div,ul").filter((el) => visible(el) && !beforeFloating.has(el) && !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && el.getBoundingClientRect().width <= 360),
-      ];
+        ...all("[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-floating-ui-portal] > *,[data-slot='dropdown-menu-content'],[data-slot='menu-content'],[data-slot='popover-content']").filter(visible),
+        ...all("div,ul").filter((el) => visible(el) && !beforeFloating.has(el) && !el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,.react-flow") && el.getBoundingClientRect().width <= 360),
+      ].filter((el) => !isBuilderTopChromeOrDraft(el));
       for (const m of menus) {
         if (entry.card?.contains(m) && exactText("발생 조건", m).length) continue;
         const hits = all("[role='menuitem'],[role='option'],[data-slot*='item'],button,li,a,div,span", m)
@@ -3939,10 +4145,9 @@
   }
 
   function findEventAddButton() {
-    const buttons = all("button,[role='button']").filter(visible).filter((b) => !isChatPreviewElement(b));
+    const buttons = all("button,[role='button']").filter(visible).filter((b) => !isBuilderTopChromeOrDraft(b) && !isChatPreviewElement(b));
     return buttons.find((b) => /^(?:\+\s*)?이벤트\s*추가$/.test(norm(b.textContent))) ||
       buttons.find((b) => /이벤트\s*추가/.test(norm(b.textContent))) ||
-      findButtonText("이벤트 추가") ||
       null;
   }
 
@@ -4586,7 +4791,12 @@
   }
 
   async function fillEvents(items, ui, payload = {}) {
-    await openTopTab("이벤트 설정", "오른쪽 토글로 켜고 끌 수 있어요");
+    await openTopTab("이벤트 설정", () => Boolean(
+      findEventAddButton() ||
+      eventExpandedCardRoots().length ||
+      markerVisible("오른쪽 토글로 켜고 끌 수 있어요") ||
+      (currentBuilderStep() === "event" && eventPageHeading())
+    ));
     await ensureEventMasterSwitchOn(ui);
 
     const mediaCatalog = await fetchEventMediaCatalog(payload, ui);
