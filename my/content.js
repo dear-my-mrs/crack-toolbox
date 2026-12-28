@@ -452,7 +452,7 @@
   let cachedUpdateInfo = null;
   let cachedUpdateAt = 0;
   async function getToolboxUpdateInfo(force = false) {
-    if (!force && cachedUpdateInfo && Date.now() - cachedUpdateAt < 60000) return cachedUpdateInfo;
+    if (!force && cachedUpdateInfo && Date.now() - cachedUpdateAt < 15000) return cachedUpdateInfo;
     const info = await sendBg({ type: 'TOOLBOX_UPDATE_STATUS', force });
     if (info && typeof info === 'object') {
       cachedUpdateInfo = info;

@@ -891,8 +891,9 @@
   }
 
   // ───────── 버튼 붙이기 ─────────
+  const isChatEpisodePage = () => /\/episodes\/|^\/chats\b/i.test(location.pathname);
   function decorate() {
-    if (suppressDecorate) return;
+    if (suppressDecorate || isChatEpisodePage()) return;
     for (const block of headerBlocks()) {
       if (block.dataset.rrDone) continue;
       block.dataset.rrDone = '1';
@@ -908,7 +909,7 @@
     }
   }
   decorate();
-  new MutationObserver(() => { if (suppressDecorate) return; clearTimeout(decorate.t); decorate.t = setTimeout(decorate, 300); })
+  new MutationObserver(() => { if (suppressDecorate || isChatEpisodePage()) return; clearTimeout(decorate.t); decorate.t = setTimeout(decorate, 300); })
     .observe(document.body, { childList: true, subtree: true });
 
   // 세트 기억 (새로고침해도 유지)

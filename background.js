@@ -80,12 +80,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (message.type === "CRACK_TXT_DEBUGGER_REPLACE_TEXT_V40") {
       await ensureAttached(tabId);
       const text = String(message.text ?? "");
-      const ctrl = { key: "Control", code: "ControlLeft", windowsVirtualKeyCode: 17, nativeVirtualKeyCode: 17 };
-      const selectAll = { key: "a", code: "KeyA", windowsVirtualKeyCode: 65, nativeVirtualKeyCode: 65, modifiers: 2 };
-      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...ctrl, modifiers: 2 });
-      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", { type: "rawKeyDown", ...selectAll });
-      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", { type: "keyUp", ...selectAll });
-      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", { type: "keyUp", ...ctrl, modifiers: 0 });
+      // CDP rawKeyDown Control(modifiers: 2) 전송 시 탭에 Ctrl 수식키 상태가 잔류해
+      // 이후 채팅창 입력에서 Ctrl+Shift+U(요약 메모리 단축키)가 오발동하는 현상을 원천 차단합니다.
+      // 선택 영역 지정은 콘텐츠 스크립트의 DOM setSelectionRange가 맡고 여기서는 텍스트만 삽입합니다.
       await chrome.debugger.sendCommand({ tabId }, "Input.insertText", { text });
       return { ok: true };
     }
@@ -191,7 +188,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 // ------------------------------------------------------------ ⑤ Dearest 폴더 자동 인식 · 내 작품 목록
 const D = self.ToolboxDearest;
-const RESCAN_TTL = 15000;
+const RESCAN_TTL = 2500;
 const CRACK_API = "https://crack-api.wrtn.ai/crack-api";
 
 async function getCrackAccessToken() {
@@ -412,7 +409,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg.type === "DEAREST_READ_BINARY_CHUNK") {
       const res = await ensureDearestIndex({ force: false });
       if (!res.ok) return { ok: false, error: "Dearest 폴더 읽기 권한이 필요해요." };
-      return D.readBinaryChunkAtPath(res.handle, msg.pathParts, msg.offset || 0, msg.length || 3 * 1024 * 1024);
+      return D.readBinaryChunkAtPath(res.handle, msg.pathParts, msg.offset || 0, msg.length || 8 * 1024 * 1024);
     }
   })().then(sendResponse).catch((error) => sendResponse({ ok: false, error: String(error?.message || error) }));
   return true;

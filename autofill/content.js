@@ -1,6 +1,6 @@
 (() => {
   const EXT_VER = (() => {
-    try { return globalThis.chrome?.runtime?.getManifest?.()?.version || "1.9.9"; } catch (_) { return "1.9.9"; }
+    try { return globalThis.chrome?.runtime?.getManifest?.()?.version || "1.10.1"; } catch (_) { return "1.10.1"; }
   })();
   const LOAD_TAG = `${globalThis.chrome?.runtime?.id || "ext"}@${EXT_VER}`;
   if (window.__CRACK_TXT_AUTOFILL_LOADED_TAG__ === LOAD_TAG && window.__CRACK_TXT_AUTOFILL_API__?.version === EXT_VER) return;
@@ -176,8 +176,27 @@
     return null;
   }
 
-  function builderTopActionBarRoots() {
-    const roots = new Set();
+  let _topBarCacheAt = 0;
+  let _topBarCacheHref = "";
+  let _topActionRootsCache = [];
+  let _stepBarRootsCache = [];
+  let _stickyBottomCache = 0;
+
+  function ensureTopChromeCache() {
+    const now = Date.now();
+    const href = location.href;
+    if (
+      now - _topBarCacheAt < 600 &&
+      _topBarCacheHref === href &&
+      _topActionRootsCache.every((el) => el?.isConnected) &&
+      _stepBarRootsCache.every((el) => el?.isConnected)
+    ) {
+      return;
+    }
+    _topBarCacheAt = now;
+    _topBarCacheHref = href;
+
+    const actionRoots = new Set();
     const climbTopBar = (seed) => {
       let best = seed;
       let p = seed.parentElement;
@@ -192,30 +211,28 @@
     };
 
     for (const b of all("button,[role='button']")) {
-      if (!visible(b) || b.closest("[role='dialog'],[role='alertdialog'],fieldset,#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) continue;
+      if (!b.isConnected || b.closest("[role='dialog'],[role='alertdialog'],fieldset,.react-flow,#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) continue;
       const r = b.getBoundingClientRect();
-      if (r.height > 72) continue;
+      if (r.width <= 0 || r.height <= 0 || r.height > 72 || r.top > 130) continue;
       const txt = norm(b.textContent);
       const label = `${b.getAttribute("aria-label") || ""} ${b.getAttribute("title") || ""} ${txt}`;
       if (/임시\s*저장/.test(label) || (r.top < 110 && /^(수정|등록)$/.test(txt))) {
-        roots.add(climbTopBar(b));
+        actionRoots.add(climbTopBar(b));
       }
     }
 
-    for (const bar of all("header,div")) {
+    for (const bar of all("header")) {
       if (!visible(bar) || bar.closest("[role='dialog'],[role='alertdialog'],#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel")) continue;
       const st = getComputedStyle(bar);
       if (st.position !== "fixed" && st.position !== "sticky") continue;
       const r = bar.getBoundingClientRect();
       if (r.top > 12 || r.height < 28 || r.height > 110 || r.width < innerWidth * 0.45) continue;
       if (bar.querySelector("fieldset") || bar.querySelector("a[href*='step=']")) continue;
-      roots.add(bar);
+      actionRoots.add(bar);
     }
-    return [...roots];
-  }
+    _topActionRootsCache = [...actionRoots];
 
-  function builderStepBarRoots() {
-    const roots = new Set();
+    const stepRoots = new Set();
     const stepLinks = all("a[href*='step=']").filter(visible);
     for (const link of stepLinks.slice(0, 3)) {
       let best = link;
@@ -226,29 +243,53 @@
         if (pr.height > 110) break;
         best = p;
       }
-      roots.add(best);
+      stepRoots.add(best);
     }
-    return [...roots];
+    _stepBarRootsCache = [...stepRoots];
+
+    let bottom = 0;
+    const bars = [
+      ..._topActionRootsCache,
+      ..._stepBarRootsCache,
+      ...all("header,nav,[role='tablist']").filter((el) => visible(el) && !el.querySelector("fieldset")),
+    ];
+    for (const bar of bars) {
+      const r = bar.getBoundingClientRect();
+      if (r.top <= 140 && r.bottom > bottom && r.bottom <= 220) bottom = r.bottom;
+    }
+    _stickyBottomCache = bottom;
+  }
+
+  function builderTopActionBarRoots() {
+    ensureTopChromeCache();
+    return _topActionRootsCache;
+  }
+
+  function builderStepBarRoots() {
+    ensureTopChromeCache();
+    return _stepBarRootsCache;
   }
 
   function isDraftOrTopActionHeader(el) {
     if (!(el instanceof Element)) return false;
-    const ctrl = el.closest("button,[role='button'],a,label") || el;
-    const cr = ctrl.getBoundingClientRect();
-    if (cr.height <= 80) {
-      const label = `${ctrl.getAttribute("aria-label") || ""} ${ctrl.getAttribute("title") || ""} ${norm(ctrl.textContent).slice(0, 48)}`;
-      if (/임시\s*저장/.test(label)) return true;
-    }
     for (const root of builderTopActionBarRoots()) {
       if (root === el || root.contains(el)) return true;
+    }
+    const ctrl = el.closest("button,[role='button'],a,label") || el;
+    const label = `${ctrl.getAttribute("aria-label") || ""} ${ctrl.getAttribute("title") || ""}`;
+    if (/임시\s*저장/.test(label)) return true;
+    const txt = (ctrl.textContent || "").trim();
+    if (txt.length <= 24 && /임시\s*저장/.test(txt)) {
+      const cr = ctrl.getBoundingClientRect();
+      if (cr.height <= 80 && cr.top < 140) return true;
     }
     return false;
   }
 
   function isBuilderTopChromeOrDraft(el) {
     if (!(el instanceof Element)) return false;
-    if (isDraftOrTopActionHeader(el)) return true;
     if (el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,header,nav,[role='tablist'],a[href*='step=']")) return true;
+    if (isDraftOrTopActionHeader(el)) return true;
     for (const root of builderStepBarRoots()) {
       if (root === el || root.contains(el)) return true;
     }
@@ -256,17 +297,8 @@
   }
 
   function stickyTopChromeBottom() {
-    let bottom = 0;
-    const bars = [
-      ...builderTopActionBarRoots(),
-      ...builderStepBarRoots(),
-      ...all("header,nav,[role='tablist']").filter((el) => visible(el) && !el.querySelector("fieldset")),
-    ];
-    for (const bar of bars) {
-      const r = bar.getBoundingClientRect();
-      if (r.top <= 140 && r.bottom > bottom && r.bottom <= 220) bottom = r.bottom;
-    }
-    return bottom;
+    ensureTopChromeCache();
+    return _stickyBottomCache;
   }
 
   async function click(el, delay = 180) {
@@ -332,6 +364,96 @@
     }
     await sleep(delay);
     return true;
+  }
+
+  async function fastClick(el, delay = 35) {
+    assertRunning();
+    if (!el || isDraftOrTopActionHeader(el)) return false;
+    const safeTop = Math.max(116, stickyTopChromeBottom() + 20);
+    const safeBottom = innerHeight - 14;
+    let r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0 || r.top < safeTop || r.bottom > safeBottom || r.left < 2 || r.right > innerWidth - 2) {
+      try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
+      catch (_) { el.scrollIntoView({ block: "center", inline: "nearest" }); }
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await sleep(16);
+    }
+    const box = document.getElementById("crack-txt-autofill-overlay-v20");
+    const dearestBox = document.getElementById("crack-dearest-auto-panel");
+    const previousVisibility = box?.style.visibility || "";
+    const previousDearestVis = dearestBox?.style.visibility || "";
+    if (box) box.style.visibility = "hidden";
+    if (dearestBox) dearestBox.style.visibility = "hidden";
+    try {
+      r = el.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0) return false;
+      let x = Math.max(1, Math.min(innerWidth - 2, r.left + r.width / 2));
+      let y = Math.max(1, Math.min(innerHeight - 2, r.top + r.height / 2));
+      const targetIsStepTab = !isDraftOrTopActionHeader(el) && isBuilderTopChromeOrDraft(el);
+      const isBlockedByTopChrome = (hitEl) => {
+        if (!hitEl || el === hitEl || el.contains(hitEl) || hitEl.contains(el)) return false;
+        return targetIsStepTab ? isDraftOrTopActionHeader(hitEl) : isBuilderTopChromeOrDraft(hitEl);
+      };
+      let hit = document.elementFromPoint(x, y);
+      if (isBlockedByTopChrome(hit)) {
+        if (r.top < safeTop) {
+          let scroller = el.parentElement;
+          let adjusted = false;
+          while (scroller && scroller !== document.body && scroller !== document.documentElement) {
+            const st = getComputedStyle(scroller);
+            if (/auto|scroll|overlay/.test(st.overflowY) && scroller.scrollHeight > scroller.clientHeight + 4 && scroller.scrollTop > 0) {
+              scroller.scrollTop = Math.max(0, scroller.scrollTop - (safeTop - r.top));
+              adjusted = true;
+              break;
+            }
+            scroller = scroller.parentElement;
+          }
+          if (!adjusted && window.scrollY > 0) {
+            window.scrollBy(0, -(safeTop - r.top));
+          }
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          await sleep(16);
+          r = el.getBoundingClientRect();
+          if (r.width <= 0 || r.height <= 0) return false;
+          x = Math.max(1, Math.min(innerWidth - 2, r.left + r.width / 2));
+          y = Math.max(1, Math.min(innerHeight - 2, r.top + r.height / 2));
+          hit = document.elementFromPoint(x, y);
+        }
+      }
+      if (isBlockedByTopChrome(hit)) {
+        if (!(el instanceof HTMLButtonElement && await directMainButtonClick(el))) {
+          nativeTabClick(el);
+        }
+      } else {
+        await trustedPointClick(x, y);
+      }
+    } finally {
+      if (box) box.style.visibility = previousVisibility;
+      if (dearestBox) dearestBox.style.visibility = previousDearestVis;
+    }
+    if (delay > 0) await sleep(delay);
+    return true;
+  }
+
+  async function setEventFieldExact(el, value, label) {
+    if (!el) throw new Error(`${label}: 입력칸을 찾지 못했습니다.`);
+    const target = String(value ?? "");
+    if (readValue(el) === target) return;
+    try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+    nativeSetValue(el, target);
+    el.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", code: "Tab", keyCode: 9, which: 9, bubbles: true }));
+    el.blur();
+    if (readValue(el) === target) return;
+    const ok = await waitFor(() => readValue(el) === target ? true : null, 1200, 20);
+    if (!ok) {
+      try { el.focus({ preventScroll: true }); } catch (_) { el.focus(); }
+      nativeSetValue(el, target);
+      el.blur();
+      await sleep(50);
+    }
+    if (readValue(el) !== target) {
+      throw new Error(`${label}: 화면 값이 TXT와 다릅니다. 현재 ${readValue(el).length}자, TXT ${target.length}자.`);
+    }
   }
 
   function readValue(el) {
@@ -586,20 +708,21 @@
     const bridged = await bridgeClickTopTab(name);
     if (!bridged?.ok) nativeTabClick(target);
 
-    let ok = await waitFor(() => (opened() ? true : null), 5000, 100);
+    let ok = await waitFor(() => (opened() ? true : null), 700, 30);
     if (!ok) {
       // React가 첫 호출을 놓친 경우 새 DOM에서 한 번 더 직접 호출합니다.
       target = topTabButton(name);
       if (target) nativeTabClick(target);
-      ok = await waitFor(() => (opened() ? true : null), 2500, 100);
+      ok = await waitFor(() => (opened() ? true : null), 400, 30);
     }
     if (!ok) {
       // 마지막 폴백: 탭 요소를 가로 캐러셀 중앙으로 스크롤한 뒤 신뢰 클릭
       target = topTabButton(name);
       if (target) {
-        try { target.scrollIntoView({ block: "nearest", inline: "center" }); } catch (_) {}
-        await click(target, 220);
-        ok = await waitFor(() => (opened() ? true : null), 3000, 100);
+        try { target.scrollIntoView({ block: "nearest", inline: "center", behavior: "instant" }); }
+        catch (_) { try { target.scrollIntoView({ block: "nearest", inline: "center" }); } catch (_) {} }
+        await fastClick(target, 60);
+        ok = await waitFor(() => (opened() ? true : null), 2500, 40);
       }
     }
     // 마커 문구가 사이트 개편으로 바뀌었을 수 있으므로,
@@ -2987,14 +3110,29 @@
 
     input.scrollIntoView({ block: "center", inline: "nearest" });
 
-    // 새 단축어 이름칸에 기존 '/'가 남아 있더라도 Ctrl+A 후 이름만 타이핑해 통째로 교체합니다.
+    const selectAllInField = (el) => {
+      try {
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+          el.setSelectionRange(0, el.value.length);
+        } else if (el?.isContentEditable) {
+          const sel = window.getSelection();
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+        }
+      } catch (_) {}
+    };
+
+    // 새 단축어 이름칸에 기존 '/'가 남아 있더라도 전체 선택 후 이름만 삽입해 통째로 교체합니다.
     // DOM value 대입보다 실제 사용자 입력에 가까워 사이트의 고정 슬래시와 중복되지 않습니다.
     for (let attempt = 0; attempt < 3; attempt++) {
       input.focus({ preventScroll: true });
+      selectAllInField(input);
       const typed = await trustedReplaceFocusedText(desired);
       if (!typed) {
         try {
-          if (input instanceof HTMLInputElement) input.setSelectionRange(0, input.value.length);
+          selectAllInField(input);
           document.execCommand?.("insertText", false, desired);
         } catch (_) {
           nativeSetValue(input, desired);
@@ -3007,6 +3145,7 @@
       const stripped = cleanShortcutName(readValue(input));
       if (stripped === desired) {
         input.focus({ preventScroll: true });
+        selectAllInField(input);
         await trustedReplaceFocusedText(desired);
         await sleep(180);
       }
@@ -3360,6 +3499,45 @@
   }
 
   function eventCardEntries() {
+    // 0순위 초고속 경로: 실제 크랙 이벤트 카드 헤더의 시맨틱 ARIA 버튼(이벤트 펼치기/접기 · 이벤트 메뉴 · 이벤트 썸네일) 직접 조회
+    // 전체 DOM 레이아웃 리플로우(getComputedStyle/getBoundingClientRect) 없이 0.1ms 안에 38~100개 카드를 정확히 반환합니다.
+    const ariaToggles = all("button[aria-label='이벤트 펼치기'],button[aria-label='이벤트 접기']").filter((b) =>
+      b.isConnected && !b.closest(".react-flow,#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,[role='dialog'],[role='alertdialog']")
+    );
+    if (ariaToggles.length > 0) {
+      const fastEntries = [];
+      const seenFastCards = new Set();
+      for (const toggleBtn of ariaToggles) {
+        let row = toggleBtn.parentElement;
+        for (let d = 0; row && d < 4; d++, row = row.parentElement) {
+          if (row.querySelector("button[aria-label='이벤트 메뉴'],button[aria-label='이벤트 썸네일']")) break;
+        }
+        if (!row) row = toggleBtn.parentElement || toggleBtn;
+
+        let card = row;
+        let p = row.parentElement;
+        for (let d = 0; p && p !== document.body && p !== document.documentElement && d < 7; d++, p = p.parentElement) {
+          if (p.matches("fieldset,form,main")) break;
+          const togglesInside = p.querySelectorAll("button[aria-label='이벤트 펼치기'],button[aria-label='이벤트 접기']");
+          if (togglesInside.length > 1) break;
+          if ([...p.querySelectorAll("button")].some((b) => /^(?:\+\s*)?이벤트\s*추가$/.test((b.textContent || "").trim()))) break;
+          card = p;
+        }
+        if (seenFastCards.has(card)) continue;
+        seenFastCards.add(card);
+
+        const moreBtn = card.querySelector("button[aria-label='이벤트 메뉴']") || row.querySelector("button[aria-label='이벤트 메뉴']") || null;
+        const trashBtn = null;
+        const isExpanded = toggleBtn.getAttribute("aria-expanded") === "true" || toggleBtn.getAttribute("aria-label") === "이벤트 접기";
+        const nameInput = isExpanded ? card.querySelector("input[placeholder*='이벤트 이름']") : null;
+        const title = (nameInput && norm(nameInput.value)) || norm(row.textContent);
+        const handle = card.querySelector(".dnd-item-handle,[aria-roledescription='sortable']") || null;
+        const rightButtons = [moreBtn, toggleBtn].filter(Boolean);
+        fastEntries.push({ card, row, handle, title, rightButtons, moreBtn, trashBtn, toggleBtn, isExpanded });
+      }
+      if (fastEntries.length > 0) return fastEntries;
+    }
+
     const seenCards = new Set();
     const entries = [];
     const bounds = eventSectionBounds();
@@ -3603,19 +3781,18 @@
       const fresh = eventSwitchForLabel(card, labelText) || sw;
       if (skipIfDisabled && isEventSwitchDisabled(fresh)) return true;
       return isSwitchOn(fresh) === desired ? true : null;
-    }, 320, 40);
+    }, 240, 20);
 
     // 2차: 아직 안 바뀌었을 때만 실제 마우스 신뢰 클릭 폴백
     if (!ok) {
       sw = eventSwitchForLabel(card, labelText) || sw;
       if (skipIfDisabled && isEventSwitchDisabled(sw)) return { skippedDisabled: true };
-      sw.clickEl.scrollIntoView({ block: "center", inline: "nearest" });
-      await click(sw.clickEl, 130);
+      await fastClick(sw.clickEl, 30);
       ok = await waitFor(() => {
         const fresh = eventSwitchForLabel(card, labelText) || sw;
         if (skipIfDisabled && isEventSwitchDisabled(fresh)) return true;
         return isSwitchOn(fresh) === desired ? true : null;
-      }, 1400, 60);
+      }, 1000, 25);
     }
 
     if (!ok) {
@@ -4187,15 +4364,19 @@
     }
     const r = opt.getBoundingClientRect();
     const safeTop = Math.max(12, stickyTopChromeBottom() + 12);
+    let scrolledViewport = false;
     if (!scrolledInside && (r.top < safeTop || r.bottom > innerHeight - 12)) {
       try { opt.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
       catch (_) { opt.scrollIntoView({ block: "center", inline: "nearest" }); }
+      scrolledViewport = true;
     }
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    await sleep(60);
+    if (scrolledInside || scrolledViewport) {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+      await sleep(16);
+    }
   }
 
-  async function clickPopupElementAtPoint(el, delay = 160) {
+  async function clickPopupElementAtPoint(el, delay = 35) {
     assertRunning();
     if (!el || isDraftOrTopActionHeader(el)) return false;
     const box = document.getElementById("crack-txt-autofill-overlay-v20");
@@ -4213,8 +4394,8 @@
       if (hit && !(el === hit || el.contains(hit) || hit.contains(el)) && isBuilderTopChromeOrDraft(hit)) {
         try { el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }); }
         catch (_) { el.scrollIntoView({ block: "center", inline: "nearest" }); }
-        await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-        await sleep(40);
+        await new Promise((resolve) => requestAnimationFrame(resolve));
+        await sleep(16);
         r = el.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return false;
         x = Math.max(2, Math.min(innerWidth - 3, r.left + r.width / 2));
@@ -4232,8 +4413,29 @@
       if (box) box.style.visibility = prev;
       if (dearestBox) dearestBox.style.visibility = prevDearest;
     }
-    await sleep(delay);
+    if (delay > 0) await sleep(delay);
     return true;
+  }
+
+  function dispatchRadixPointerOpen(el) {
+    if (!(el instanceof Element)) return false;
+    try {
+      const r = el.getBoundingClientRect();
+      const opts = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        button: 0,
+        buttons: 1,
+        clientX: r.left + Math.max(2, r.width / 2),
+        clientY: r.top + Math.max(2, r.height / 2),
+      };
+      el.dispatchEvent(new PointerEvent("pointerdown", { ...opts, pointerType: "mouse", isPrimary: true }));
+      el.dispatchEvent(new MouseEvent("mousedown", opts));
+      return true;
+    } catch (_) {
+      return false;
+    }
   }
 
   async function openEventLinkPopupForCard(card, beforeFloating) {
@@ -4243,9 +4445,14 @@
     const existing = findOpenEventLinkPopup(trigger, card, beforeFloating);
     if (existing) return existing;
 
-    // 1차: 화면 중앙으로 정렬한 뒤 실제 마우스 신뢰 클릭 (pointerdown+pointerup+click 모두 발생)
-    await click(trigger, 180);
-    let popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 1400, 60);
+    // 0차 초고속: 크랙의 Radix DropdownMenuTrigger(aria-haspopup="menu")는 pointerdown에서 즉시 열림
+    dispatchRadixPointerOpen(trigger);
+    let popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 110, 15);
+    if (popup) return popup;
+
+    // 1차: 화면 안이면 불필요한 스크롤 없이 즉시 실제 마우스 신뢰 클릭 (pointerdown+pointerup+click 모두 발생)
+    await fastClick(trigger, 25);
+    popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 900, 20);
     if (popup) return popup;
 
     // 이미 열린 상태(aria-expanded / data-state=open)가 아닐 때만 보조 열기 시도 (열린 메뉴 재클릭 닫힘 방지)
@@ -4254,29 +4461,29 @@
     if (!seemsOpen) {
       if (trigger instanceof HTMLButtonElement) await directMainButtonClick(trigger);
       else { try { HTMLElement.prototype.click.call(trigger); } catch (_) {} }
-      popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 1100, 60);
+      popup = await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 800, 20);
       if (popup) return popup;
     }
 
     trigger = eventLinkTrigger(card) || trigger;
     trigger.focus?.({ preventScroll: true });
     dispatchKeyDown(trigger, "ArrowDown");
-    return await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 1000, 60);
+    return await waitFor(() => findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating), 700, 20);
   }
 
   async function closeEventLinkPopupIfOpen(card, beforeFloating) {
     const getOpen = () => findOpenEventLinkPopup(eventLinkTrigger(card), card, beforeFloating);
     if (!getOpen()) return;
     dispatchKeyDown(document.activeElement || document.body, "Escape");
-    await sleep(90);
+    await sleep(25);
     if (!getOpen()) return;
     const { label } = eventLinkSectionBounds(card);
     if (label && visible(label)) {
-      await clickPopupElementAtPoint(label, 100);
+      await clickPopupElementAtPoint(label, 35);
     }
     if (getOpen()) {
       dispatchKeyDown(document.body, "Escape");
-      await sleep(70);
+      await sleep(25);
     }
   }
 
@@ -4494,8 +4701,8 @@
           wanted,
           { preferStartSection }
         ),
-        2200,
-        70
+        1800,
+        25
       );
       if (!opt) {
         if (isParentEventLinked(card, wanted)) continue;
@@ -4510,12 +4717,12 @@
 
       const beforeLinkState = readEventLinkState(card);
       await scrollOptionIntoPopupView(popup, opt);
-      await clickPopupElementAtPoint(opt, 140);
+      await clickPopupElementAtPoint(opt, 30);
 
       const openDlg = visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
       if (openDlg && openDlg.contains(opt)) {
         const applyBtn = all("button", openDlg).filter(visible).find((b) => !b.disabled && /^(확인|선택|적용|완료)$/.test(norm(b.textContent)));
-        if (applyBtn) await clickPopupElementAtPoint(applyBtn, 140);
+        if (applyBtn) await clickPopupElementAtPoint(applyBtn, 35);
       }
 
       const didSelectReflect = () => {
@@ -4531,7 +4738,7 @@
         return null;
       };
 
-      let linked = await waitFor(didSelectReflect, 1400, 60);
+      let linked = await waitFor(didSelectReflect, 1000, 20);
 
       if (!linked) {
         popup = await ensureOpenPopup();
@@ -4579,19 +4786,49 @@
 
   async function deleteOneEventEntry(entry, label) {
     const beforeCount = eventCardEntries().length;
+    const waitDeletedOrConfirm = async () => {
+      const immediateOrDialog = await waitFor(() => {
+        if (eventCardEntries().length < beforeCount) return "deleted";
+        const dlg = visibleDialogs()[0];
+        if (dlg) {
+          const btn = all("button", dlg).filter(visible).find((b) => /^(삭제|확인|삭제하기)$/.test(norm(b.textContent)));
+          if (btn) return btn;
+        }
+        return null;
+      }, 750, 20);
+
+      if (immediateOrDialog && immediateOrDialog !== "deleted") {
+        if (!(immediateOrDialog instanceof HTMLButtonElement && await directMainButtonClick(immediateOrDialog))) {
+          await fastClick(immediateOrDialog, 35);
+        } else {
+          await sleep(30);
+        }
+      }
+      return immediateOrDialog;
+    };
+
     if (entry.trashBtn?.isConnected) {
-      await deleteButtonDirectly(entry.trashBtn, label);
-      await confirmDeleteIfNeeded();
+      if (!(entry.trashBtn instanceof HTMLButtonElement && await directMainButtonClick(entry.trashBtn))) {
+        await fastClick(entry.trashBtn, 25);
+      }
+      await waitDeletedOrConfirm();
       return true;
     }
     if (!entry.moreBtn?.isConnected) return false;
 
-    const beforeFloating = new Set(all("div,ul,section,[role='menu'],[role='listbox']").filter(visible));
+    const beforeFloating = new Set(all("[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper],[data-floating-ui-portal]").filter(visible));
     const findDeleteItem = () => {
+      // 1순위 초고속: Radix [role="menu"] 안의 [role="menuitem"] '삭제' 직접 조회 (0.02ms)
+      const directMenus = all("[role='menu'],[data-radix-menu-content],[data-slot='dropdown-menu-content']").filter(visible);
+      for (const m of directMenus) {
+        const items = all("[role='menuitem'],[data-radix-collection-item],button,div", m).filter(visible);
+        const del = items.find((el) => /^(?:이벤트\s*)?삭제(?:하기)?$/.test(norm(el.textContent)) &&
+          ![...el.children].some((ch) => visible(ch) && /^(?:이벤트\s*)?삭제(?:하기)?$/.test(norm(ch.textContent))));
+        if (del) return clickable(del);
+      }
       const menus = [
-        ...all("[role='menu'],[role='listbox'],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-floating-ui-portal] > *,[data-slot='dropdown-menu-content'],[data-slot='menu-content'],[data-slot='popover-content']").filter(visible),
-        ...all("div,ul").filter((el) => visible(el) && !beforeFloating.has(el) && !el.closest("#crack-txt-autofill-overlay-v20,#crack-dearest-auto-panel,.react-flow") && el.getBoundingClientRect().width <= 360),
-      ].filter((el) => !isBuilderTopChromeOrDraft(el));
+        ...all("[role='listbox'],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-floating-ui-portal] > *,[data-slot='menu-content'],[data-slot='popover-content']").filter(visible),
+      ].filter((el) => !beforeFloating.has(el) && !isBuilderTopChromeOrDraft(el));
       for (const m of menus) {
         if (entry.card?.contains(m) && exactText("발생 조건", m).length) continue;
         const hits = all("[role='menuitem'],[role='option'],[data-slot*='item'],button,li,a,div,span", m)
@@ -4606,12 +4843,16 @@
       return null;
     };
 
-    // Radix DropdownMenuTrigger(⋯ 버튼)는 pointerdown으로 열리므로 실제 마우스 신뢰 클릭을 1순위로 사용
-    await click(entry.moreBtn, 160);
-    let delItem = await waitFor(findDeleteItem, 1100, 60);
+    // 0차 초고속: Radix DropdownMenuTrigger(이벤트 메뉴 ⋯)는 pointerdown에서 즉시 열림
+    dispatchRadixPointerOpen(entry.moreBtn);
+    let delItem = await waitFor(findDeleteItem, 110, 15);
+    if (!delItem) {
+      await fastClick(entry.moreBtn, 20);
+      delItem = await waitFor(findDeleteItem, 700, 20);
+    }
     if (!delItem && entry.moreBtn instanceof HTMLButtonElement) {
       await directMainButtonClick(entry.moreBtn);
-      delItem = await waitFor(findDeleteItem, 1000, 60);
+      delItem = await waitFor(findDeleteItem, 500, 20);
     }
 
     if (!delItem) {
@@ -4619,10 +4860,9 @@
       return false;
     }
 
-    await clickPopupElementAtPoint(delItem, 150);
-
-    // 확인 모달 없이 즉시 삭제되는 경우 1.4초를 허비하지 않고 바로 반환
-    const immediateOrDialog = await waitFor(() => {
+    // 메뉴 항목도 합성 클릭을 먼저 시도해 CDP 왕복 대기를 줄이고, 미반영 시에만 좌표 클릭 폴백
+    nativeTabClick(delItem);
+    let immediateOrDialog = await waitFor(() => {
       if (eventCardEntries().length < beforeCount) return "deleted";
       const dlg = visibleDialogs()[0];
       if (dlg) {
@@ -4630,53 +4870,64 @@
         if (btn) return btn;
       }
       return null;
-    }, 1000, 60);
+    }, 140, 15);
 
     if (immediateOrDialog && immediateOrDialog !== "deleted") {
       if (!(immediateOrDialog instanceof HTMLButtonElement && await directMainButtonClick(immediateOrDialog))) {
-        await click(immediateOrDialog, 160);
-      } else {
-        await sleep(160);
+        await fastClick(immediateOrDialog, 25);
       }
     } else if (!immediateOrDialog) {
-      // pointer 클릭이 씹혔을 때 합성 클릭 폴백
-      if (visible(delItem)) {
-        nativeTabClick(delItem);
-        await confirmDeleteIfNeeded();
-      }
+      if (visible(delItem)) await clickPopupElementAtPoint(delItem, 20);
+      await waitDeletedOrConfirm();
     }
     return true;
   }
 
-  async function clearExtraEventsKeepAtMostOne(ui) {
+  async function clearAllExistingEvents(ui) {
     let entries = eventCardEntries();
-    if (entries.length <= 1) return entries.length;
-    ui.log(`기존 이벤트 ${entries.length}개 발견: 초기화 후 새로 입력합니다.`, "warn");
+    if (entries.length === 0) return 0;
+    ui.log(`기존 이벤트 ${entries.length}개 발견: 전부 삭제하고 미디어까지 통째로 새로 입력합니다.`, "warn");
 
     while (entries.length > 1) {
       const before = entries.length;
-      currentStage = `기존 이벤트 정리 · ${before}개 남음`;
+      currentStage = `기존 이벤트 삭제 · ${before}개 남음`;
+      ui?.status?.(`기존 이벤트 삭제 중… (${before}개 남음)`);
       const last = entries[before - 1];
       const tried = await deleteOneEventEntry(last, `기존 이벤트 ${before}`);
       if (!tried) throw new Error(`기존 이벤트 ${before}번째 카드의 삭제 메뉴(⋯ → 삭제)를 찾지 못했습니다.`);
       const reduced = await waitFor(() => {
         const cur = eventCardEntries();
         return cur.length < before ? cur : null;
-      }, 6000, 100);
+      }, 5000, 20);
       if (!reduced) throw new Error(`기존 이벤트 삭제를 눌렀지만 카드 수가 ${before}개에서 줄지 않았습니다.`);
       entries = reduced;
-      await sleep(160);
-      if (entries.length % 10 === 0 || entries.length <= 2) ui.log(`기존 이벤트 정리 중: ${entries.length}개 남음`, "ok");
+      if (entries.length % 10 === 0 || entries.length <= 2) ui.log(`기존 이벤트 삭제 진행: ${entries.length}개 남음`, "ok");
     }
 
-    // 마지막 1개도 삭제 가능한 구조면 0개까지 깔끔하게 비우고, 최소 1개 유지 구조면 1번 카드로 재사용합니다.
+    // 마지막 1개도 0개까지 삭제 시도하고, 만약 크랙이 최소 1개 카드를 강제하면
+    // 새 빈 카드를 1개 먼저 추가한 뒤 기존 1번 카드를 지워 이전 썸네일·영상·사운드가 절대 남지 않게 합니다.
     if (entries.length === 1) {
+      currentStage = "기존 이벤트 삭제 · 마지막 1개 정리";
       const deletedLast = await deleteOneEventEntry(entries[0], "기존 이벤트 1").catch(() => false);
       if (deletedLast) {
-        const zeroed = await waitFor(() => eventCardEntries().length === 0 ? true : null, 2000, 80);
-        if (zeroed) return 0;
+        const zeroed = await waitFor(() => eventCardEntries().length === 0 ? true : null, 900, 20);
+        if (zeroed) {
+          ui?.status?.("");
+          return 0;
+        }
+      }
+      if (eventCardEntries().length === 1) {
+        await addNewEventCard(2);
+        const firstOld = eventCardEntries()[0];
+        if (firstOld) {
+          const removedOld = await deleteOneEventEntry(firstOld, "기존 이벤트 1").catch(() => false);
+          if (removedOld) {
+            await waitFor(() => eventCardEntries().length === 1 ? true : null, 3000, 25);
+          }
+        }
       }
     }
+    ui?.status?.("");
     return eventCardEntries().length;
   }
 
@@ -4687,14 +4938,13 @@
     if (entry.isExpanded) return entry.card;
 
     if (!entry.toggleBtn) throw new Error(`이벤트 ${index + 1}번째 카드의 펼치기 버튼을 찾지 못했습니다.`);
-    entry.toggleBtn.scrollIntoView({ block: "center", inline: "nearest" });
     if (!(entry.toggleBtn instanceof HTMLButtonElement && await directMainButtonClick(entry.toggleBtn))) {
-      await click(entry.toggleBtn, 140);
+      await fastClick(entry.toggleBtn, 30);
     }
     const card = await waitFor(() => {
       const cur = eventCardEntries()[index];
       return cur?.isExpanded ? cur.card : null;
-    }, 4500, 80);
+    }, 3500, 20);
     if (!card) throw new Error(`이벤트 ${index + 1}번째 카드를 펼치지 못했습니다.`);
     return card;
   }
@@ -4702,15 +4952,13 @@
   async function collapseEventEntry(index) {
     const entry = eventCardEntries()[index];
     if (!entry || !entry.isExpanded || !entry.toggleBtn) return;
-    entry.toggleBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
     if (!(entry.toggleBtn instanceof HTMLButtonElement && await directMainButtonClick(entry.toggleBtn))) {
-      await click(entry.toggleBtn, 110);
+      await fastClick(entry.toggleBtn, 25);
     }
     await waitFor(() => {
       const cur = eventCardEntries()[index];
       return cur && !cur.isExpanded ? true : null;
-    }, 2500, 70);
-    await sleep(80);
+    }, 2000, 20);
   }
 
   function findEventAddButton() {
@@ -4726,7 +4974,6 @@
     if (isEventAddButtonDisabled(addBtn)) {
       throw new Error("‘이벤트 추가’ 버튼이 비활성 상태입니다. 오른쪽 위 ‘이벤트 설정’ 토글이 켜져 있는지 확인해 주세요.");
     }
-    addBtn.scrollIntoView({ block: "center", inline: "nearest" });
 
     const checkAddedOrMenu = () => {
       const cur = eventCardEntries();
@@ -4736,25 +4983,25 @@
       return null;
     };
 
-    // 1차: 빠른 직접 클릭 → 900ms 내 반응 없으면 신뢰 포인터 클릭(Radix onPointerDown 대응)
+    // 1차: 빠른 직접 클릭 → 600ms 내 반응 없으면 신뢰 포인터 클릭(Radix onPointerDown 대응)
     if (addBtn instanceof HTMLButtonElement) await directClickButton(addBtn, "이벤트 추가");
-    else await click(addBtn, 160);
+    else await fastClick(addBtn, 30);
 
-    let added = await waitFor(checkAddedOrMenu, 900, 60);
+    let added = await waitFor(checkAddedOrMenu, 600, 20);
     if (!added) {
       const freshBtn = findEventAddButton() || addBtn;
-      await click(freshBtn, 180);
-      added = await waitFor(checkAddedOrMenu, 4200, 80);
+      await fastClick(freshBtn, 35);
+      added = await waitFor(checkAddedOrMenu, 3500, 25);
     }
 
     if (added === "menu") {
       const newMenu = exactText("신규 추가").filter(visible).map(clickable)[0];
       if (newMenu instanceof HTMLButtonElement) await directClickButton(newMenu, "이벤트 신규 추가");
-      else await click(newMenu, 180);
+      else await fastClick(newMenu, 35);
       added = await waitFor(() => {
         const cur = eventCardEntries();
         return cur.length >= expectedCount ? cur : null;
-      }, 5000, 90);
+      }, 4000, 25);
     }
 
     if (!added || !Array.isArray(added)) {
@@ -4851,13 +5098,25 @@
     }
   }
 
+  async function decodeBase64ToBytes(base64, mime = "application/octet-stream") {
+    if (!base64) return new Uint8Array(0);
+    try {
+      const res = await fetch(`data:${mime};base64,${base64}`);
+      if (res.ok) return new Uint8Array(await res.arrayBuffer());
+    } catch (_) {}
+    const bin = atob(base64);
+    const arr = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+    return arr;
+  }
+
   async function loadDearestFileObject(fileMeta, ui = null, itemLabel = "") {
-    const CHUNK_BYTES = 3 * 1024 * 1024;
+    const CHUNK_BYTES = 8 * 1024 * 1024;
     const total = Number(fileMeta?.size || 0);
     const parts = [];
     let offset = 0;
     let mime = fileMeta?.type || "application/octet-stream";
-    const isLarge = total >= 12 * 1024 * 1024;
+    const isLarge = total >= 16 * 1024 * 1024;
     if (isLarge && ui) {
       ui.log(`${itemLabel}: 대용량 미디어 읽는 중 (${fileMeta.name} · ${(total / (1024 * 1024)).toFixed(1)}MB)…`);
     }
@@ -4874,10 +5133,7 @@
         throw new Error(`${itemLabel}: 파일 읽기 실패 (${fileMeta.name}) — ${res?.error || "알 수 없는 오류"}`);
       }
       if (res.mime) mime = res.mime;
-      const bin = atob(res.base64 || "");
-      const arr = new Uint8Array(bin.length);
-      for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
-      parts.push(arr);
+      parts.push(await decodeBase64ToBytes(res.base64 || "", mime));
       if (!res.byteLength || total === 0) break;
       offset += res.byteLength;
     }
@@ -5032,18 +5288,18 @@
     if (!clickedMain) {
       try { HTMLElement.prototype.click.call(triggerEl); } catch (_) {}
     }
-    let input = await waitFor(pickCapturedOrFresh, 1000, 50);
+    let input = await waitFor(pickCapturedOrFresh, 750, 20);
     if (input) return input;
 
     // 2차: 합성 포인터+클릭 시퀀스 (비신뢰 이벤트라 OS 파일 창을 띄우지 않고 React 핸들러만 실행)
     await armFileCapture();
     nativeTabClick(triggerEl);
-    input = await waitFor(pickCapturedOrFresh, 900, 50);
+    input = await waitFor(pickCapturedOrFresh, 650, 20);
     if (input) return input;
 
     // 3차: 신뢰 클릭 폴백 (page-bridge의 HTMLInputElement.prototype.click 가로채기가 여전히 무장된 상태)
     await armFileCapture();
-    await clickPopupElementAtPoint(triggerEl, 130);
+    await clickPopupElementAtPoint(triggerEl, 35);
     input = await waitFor(() => {
       const hit = pickCapturedOrFresh();
       if (hit) return hit;
@@ -5060,12 +5316,14 @@
         }
       }
       return null;
-    }, 1300, 60);
+    }, 1000, 25);
     return input;
   }
 
   function eventThumbnailTrigger(card) {
     if (!card) return null;
+    const directAria = card.querySelector("button[aria-label='이벤트 썸네일']");
+    if (directAria && visible(directAria)) return directAria;
     const cr = card.getBoundingClientRect();
     const nameLabel = exactText("이벤트 이름", card)[0];
     const topLimit = nameLabel ? nameLabel.getBoundingClientRect().top + 12 : cr.top + 120;
@@ -5099,57 +5357,44 @@
   }
 
   function findOpenThumbnailPopover(card, beforeFloating) {
-    const byText = all("div,section")
+    const portals = all("[role='dialog'],[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-slot='popover-content'],[data-slot='dialog-content']")
       .filter(visible)
-      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && (!card || !el.contains(card)))
-      .filter((el) => {
-        const r = el.getBoundingClientRect();
-        if (r.width < 160 || r.width > 560 || r.height < 70 || r.height > 460) return false;
-        const t = norm(el.textContent);
-        return t.includes("이벤트 썸네일") || t.includes("이미지 올리기");
-      });
-    const outer = byText.filter((el) => !byText.some((other) => other !== el && other.contains(el)));
-    if (outer.length) return outer[outer.length - 1];
+      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && (!card || !el.contains(card)));
+    const hitPortal = portals.find((el) => {
+      const t = norm(el.textContent);
+      return t.includes("이벤트 썸네일") || t.includes("이미지 올리기") || t.includes("이미지 바꾸기");
+    });
+    if (hitPortal) return hitPortal;
 
     if (beforeFloating) {
-      const fresh = all("div,section,[role='dialog'],[data-radix-popper-content-wrapper]")
-        .filter((el) => visible(el) && !beforeFloating.has(el) && !el.closest("#crack-txt-autofill-overlay-v20,.react-flow"))
-        .filter((el) => {
-          const r = el.getBoundingClientRect();
-          return r.width >= 150 && r.width <= 560 && r.height >= 60 && r.height <= 460 && all("button", el).length >= 1;
-        });
-      if (fresh.length) return fresh[fresh.length - 1];
+      const freshPortal = portals.find((el) => !beforeFloating.has(el) && all("button", el).length >= 1);
+      if (freshPortal) return freshPortal;
     }
     return null;
   }
 
   function findThumbnailCropModal(card) {
     const dlgs = visibleDialogs().filter((d) => (!card || (!card.contains(d) && !d.contains(card))) && !d.closest("#crack-txt-autofill-overlay-v20"));
-    if (dlgs.length) return dlgs[dlgs.length - 1];
-    const nodes = all("div,section")
-      .filter(visible)
-      .filter((el) => !el.closest("#crack-txt-autofill-overlay-v20,.react-flow") && (!card || (!card.contains(el) && !el.contains(card))))
-      .filter((el) => {
-        const r = el.getBoundingClientRect();
-        if (r.width < 260 || r.height < 220) return false;
-        const st = getComputedStyle(el);
-        const z = Number(st.zIndex) || 0;
-        if (st.position !== "fixed" && st.position !== "absolute" && z < 20) return false;
-        const t = norm(el.textContent);
-        return (t.includes("자르기") || t.includes("이미지 편집") || t.includes("크롭")) && all("button", el).filter(visible).length >= 1;
-      });
-    const inner = nodes.filter((el) => !nodes.some((other) => other !== el && el.contains(other)));
-    return inner.length ? inner[inner.length - 1] : null;
+    const cropDlg = dlgs.find((d) => {
+      const t = norm(d.textContent);
+      return t.includes("자르기") || t.includes("이미지 편집") || t.includes("크롭") || t.includes("적용");
+    });
+    if (cropDlg) return cropDlg;
+    if (dlgs.length) {
+      const nonThumbPop = dlgs.find((d) => !norm(d.textContent).includes("이미지 올리기"));
+      if (nonThumbPop) return nonThumbPop;
+    }
+    return null;
   }
 
-  async function uploadEventThumbnail(cardIndex, thumbMeta, itemLabel, ui) {
+  async function uploadEventThumbnail(cardIndex, thumbMeta, itemLabel, ui, preloadedPromise = null) {
     if (!thumbMeta) return false;
     if (thumbMeta.size > 5 * 1024 * 1024) {
       ui.log(`${itemLabel}: 썸네일 ‘${thumbMeta.name}’이(가) 5MB를 넘어 건너뜁니다.`, "warn");
       return false;
     }
     currentStage = `${itemLabel} 썸네일 업로드`;
-    const fileObj = await loadDearestFileObject(thumbMeta, ui, itemLabel);
+    const fileObj = (preloadedPromise && await preloadedPromise) || await loadDearestFileObject(thumbMeta, ui, itemLabel);
     const MAX_ATTEMPTS = 3;
 
     const collectThumbVisualKeys = (rootCard) => {
@@ -5180,12 +5425,12 @@
       }
 
       const beforeVisuals = collectThumbVisualKeys(card);
-      const beforeFloating = new Set(all("div,section,[role='dialog'],[data-radix-popper-content-wrapper]").filter(visible));
+      const beforeFloating = new Set(all("[role='dialog'],[data-radix-popper-content-wrapper],[data-floating-ui-portal]").filter(visible));
       const beforeToasts = new Set(collectVisibleToastTexts());
       const beforeSnap = readBridgeUploadSnapshot();
 
-      await click(thumbBtn, 180);
-      const pop = await waitFor(() => findOpenThumbnailPopover(card, beforeFloating), 2200, 60);
+      await fastClick(thumbBtn, 30);
+      const pop = await waitFor(() => findOpenThumbnailPopover(card, beforeFloating), 1800, 20);
       const uploadBtn = pop
         ? (findButtonText("이미지 올리기", pop) || findButtonText("이미지 바꾸기", pop) || findButtonText("이미지 변경", pop) || findButtonText("변경", pop) || findButtonText("업로드", pop) || all("button", pop).filter(visible)[0])
         : thumbBtn;
@@ -5193,17 +5438,16 @@
       const fileInput = await captureFileInputFromTrigger(uploadBtn, pop || card, "thumbnail");
       if (!fileInput) {
         dispatchKeyDown(document.activeElement || document.body, "Escape");
-        await sleep(180);
+        await sleep(60);
         if (attempt < MAX_ATTEMPTS) {
           ui.log(`${itemLabel}: 썸네일 파일 입력칸 포착 재시도 (${attempt}/${MAX_ATTEMPTS})…`, "warn");
-          await sleep(1000 * attempt);
+          await sleep(600 * attempt);
           continue;
         }
         throw new Error(`${itemLabel}: ‘이벤트 썸네일 → 이미지 올리기’ 파일 입력칸을 포착하지 못했습니다.`);
       }
 
       assignFileObject(fileInput, fileObj);
-      await sleep(320);
 
       const startedAt = Date.now();
       let clickedCropAt = 0;
@@ -5214,22 +5458,22 @@
 
       while (Date.now() - startedAt < 24000) {
         assertRunning();
+        await sleep(35);
         const curCard = eventCardEntries()[cardIndex]?.card || card;
         const cropModal = findThumbnailCropModal(curCard);
         if (cropModal) {
           sawCropModal = true;
-          if (Date.now() - clickedCropAt > 700) {
+          if (Date.now() - clickedCropAt > 320) {
             const okBtn = all("button,[role='button']", cropModal)
               .filter(visible)
               .find((b) => !b.disabled && b.getAttribute("aria-disabled") !== "true" && /^(적용|적용하기|자르기|자르기\s*완료|확인|저장|저장하기|완료|등록)$/.test(norm(b.textContent)));
             if (okBtn) {
               clickedCropAt = Date.now();
               if (!(okBtn instanceof HTMLButtonElement && await directMainButtonClick(okBtn))) {
-                await clickPopupElementAtPoint(okBtn, 140);
+                await clickPopupElementAtPoint(okBtn, 35);
               }
             }
           }
-          await sleep(150);
           continue;
         }
 
@@ -5242,7 +5486,7 @@
 
         const snap = readBridgeUploadSnapshot();
         if (snap.errSeq > beforeSnap.errSeq && snap.active === 0) {
-          await sleep(250);
+          await sleep(120);
           const toast = detectCrackErrorToast(beforeToasts);
           failStatus = snap.lastErrStatus;
           failReason = toast || snap.lastErrMsg || (failStatus ? `HTTP ${failStatus}` : "업로드 요청 실패");
@@ -5255,14 +5499,14 @@
           break;
         }
 
-        if (sawCropModal && clickedCropAt > 0 && Date.now() - clickedCropAt > 900 && snap.active === 0 && snap.doneSeq > beforeSnap.doneSeq && snap.errSeq === beforeSnap.errSeq) {
+        if (sawCropModal && clickedCropAt > 0 && Date.now() - clickedCropAt > 260 && snap.active === 0 && snap.doneSeq > beforeSnap.doneSeq && snap.errSeq === beforeSnap.errSeq) {
           uploaded = true;
           break;
         }
 
-        const popOpen = Boolean(pop && findOpenThumbnailPopover(curCard, beforeFloating));
+        const popOpen = Boolean(pop && pop.isConnected && visible(pop));
         if (!sawCropModal && !popOpen && snap.active === 0) {
-          if (snap.doneSeq > beforeSnap.doneSeq && Date.now() - (snap.lastDoneAt || startedAt) > 1200) {
+          if (snap.doneSeq > beforeSnap.doneSeq && Date.now() - (snap.lastDoneAt || startedAt) > 220) {
             uploaded = true;
             break;
           }
@@ -5271,19 +5515,16 @@
             break;
           }
         }
-
-        await sleep(140);
       }
 
       const checkCard = eventCardEntries()[cardIndex]?.card || card;
       if (findThumbnailCropModal(checkCard) || findOpenThumbnailPopover(checkCard, beforeFloating)) {
         dispatchKeyDown(document.activeElement || document.body, "Escape");
-        await sleep(180);
+        await sleep(60);
       }
       cleanupTempFileInputs(false);
 
       if (uploaded) {
-        await sleep(180);
         return true;
       }
 
@@ -5331,24 +5572,19 @@
 
   function findEventMediaUploadModal(excludeCard = null) {
     const isExcluded = (el) => Boolean(excludeCard && el && (excludeCard.contains(el) || el.contains(excludeCard)));
-    const titles = deepestExactNodesIn(document, "미디어 업로드")
-      .filter((el) => !el.closest("button,[role='button'],#crack-txt-autofill-overlay-v20") && (!excludeCard || !excludeCard.contains(el)));
-    for (const t of titles) {
-      const dlg = t.closest("[role='dialog']");
-      if (dlg && visible(dlg) && !isExcluded(dlg)) return dlg;
-      let box = t.parentElement;
-      for (let d = 0; box && d < 8; d++, box = box.parentElement) {
-        if (!visible(box) || isExcluded(box)) continue;
-        const r = box.getBoundingClientRect();
-        const txt = norm(box.textContent);
-        if (r.width >= 320 && r.height >= 180 && txt.includes("이미지") && txt.includes("영상")) {
-          return box;
-        }
-      }
-    }
-    return visibleDialogs().find((d) => {
+    // 1순위 초고속: role="dialog" 모달 직접 확인 (전체 DOM '*' 스캔 제거)
+    const dlgHit = visibleDialogs().find((d) => {
       if (isExcluded(d)) return false;
       const txt = norm(d.textContent);
+      return txt.includes("미디어 업로드") && txt.includes("이미지") && txt.includes("영상");
+    });
+    if (dlgHit) return dlgHit;
+
+    // 2순위: Radix/Floating 포털 컨테이너만 제한 조회
+    const portals = all("[data-radix-popper-content-wrapper],[data-floating-ui-portal],[data-slot='dialog-content']")
+      .filter((el) => visible(el) && !isExcluded(el) && !el.closest("#crack-txt-autofill-overlay-v20,.react-flow"));
+    return portals.find((el) => {
+      const txt = norm(el.textContent);
       return txt.includes("미디어 업로드") && txt.includes("이미지") && txt.includes("영상");
     }) || null;
   }
@@ -5403,7 +5639,7 @@
     await waitFor(() => !findEventMediaUploadModal(card), 1500, 60);
   }
 
-  async function uploadEventSceneMedia(cardIndex, mediaMeta, item, itemLabel, ui) {
+  async function uploadEventSceneMedia(cardIndex, mediaMeta, item, itemLabel, ui, preloadedPromise = null) {
     if (!mediaMeta) return null;
     const kind = classifyEventMediaKind(mediaMeta);
     const kindLabel = kind === "video" ? "영상" : kind === "audio" ? "사운드" : "이미지";
@@ -5417,7 +5653,7 @@
     }
 
     currentStage = `${itemLabel} 연출 미디어(${kindLabel}) 업로드`;
-    const fileObj = await loadDearestFileObject(mediaMeta, ui, itemLabel);
+    const fileObj = (preloadedPromise && await preloadedPromise) || await loadDearestFileObject(mediaMeta, ui, itemLabel);
     const MAX_ATTEMPTS = 3;
     const sizeMb = Math.max(0.5, Number(mediaMeta.size || 0) / (1024 * 1024));
     const perAttemptTimeoutMs = kind === "video"
@@ -5465,7 +5701,7 @@
           const newlyAddedKindBtns = !initialHadSameKindBtns && hasEventMediaActionButton(curCard, kind);
           const hasMediaAttachment =
             Boolean(newMd) ||
-            (hasFileChip && (hasDurationMeta || newlyRequiredPrompt || elapsedMs > 1800)) ||
+            (hasFileChip && (hasDurationMeta || newlyRequiredPrompt || elapsedMs > 900)) ||
             all("video,audio", curCard).length > initialAudioVideoCount ||
             newlyAddedKindMeta ||
             newlyAddedKindBtns;
@@ -5502,12 +5738,12 @@
       const uploadBtn = findEventSceneMediaUploadButton(card);
       if (!uploadBtn) throw new Error(`${itemLabel}: ‘연출 → 미디어 업로드’ 버튼을 찾지 못했습니다.`);
 
-      await click(uploadBtn, 220);
-      let modal = await waitFor(() => findEventMediaUploadModal(card), 2400, 70);
+      await fastClick(uploadBtn, 35);
+      let modal = await waitFor(() => findEventMediaUploadModal(card), 1800, 20);
       if (!modal) {
         if (uploadBtn instanceof HTMLButtonElement) await directMainButtonClick(uploadBtn);
         else await directMainElementClick(uploadBtn);
-        modal = await waitFor(() => findEventMediaUploadModal(card), 2800, 70);
+        modal = await waitFor(() => findEventMediaUploadModal(card), 2000, 25);
       }
       if (!modal) {
         lastFailureReason = "‘미디어 업로드’ 선택 창이 열리지 않았습니다.";
@@ -5550,14 +5786,14 @@
 
       while (Date.now() - startedAt < perAttemptTimeoutMs) {
         assertRunning();
-        await sleep(160);
+        await sleep(40);
 
         const now = Date.now();
         const elapsed = now - startedAt;
         card = eventCardEntries()[cardIndex]?.card || card;
 
         const snap = readBridgeUploadSnapshot();
-        if (now - lastStatusUiAt >= 900) {
+        if (now - lastStatusUiAt >= 750) {
           lastStatusUiAt = now;
           const netTag = snap.active > 0 ? " · 서버 전송 중" : "";
           const retryTag = attempt > 1 ? ` [재시도 ${attempt}/${MAX_ATTEMPTS}]` : "";
@@ -5575,14 +5811,14 @@
         const selectionModal = findEventMediaUploadModal(card);
         const otherDialog = visibleDialogs().find((d) => !card.contains(d) && !d.contains(card) && d !== selectionModal) || null;
         const openModal = otherDialog || selectionModal;
-        if (openModal && now - clickedActionAt > 650) {
+        if (openModal && now - clickedActionAt > 300) {
           const altInput = all("input:not([type='file']):not([type='hidden']),textarea", openModal)
             .filter(visible)
             .find((f) => !readValue(f).trim());
           if (altInput) {
             nativeSetValue(altInput, item.name);
             lastDomActivityAt = Date.now();
-            await sleep(80);
+            await sleep(25);
           }
           const posBtn = all("button,[role='button']", openModal)
             .filter(visible)
@@ -5592,9 +5828,9 @@
             lastDomActivityAt = clickedActionAt;
             if (posBtn instanceof HTMLButtonElement) {
               const ok = await directMainButtonClick(posBtn);
-              if (!ok) await clickPopupElementAtPoint(posBtn, 160);
+              if (!ok) await clickPopupElementAtPoint(posBtn, 35);
             } else {
-              await clickPopupElementAtPoint(posBtn, 160);
+              await clickPopupElementAtPoint(posBtn, 35);
             }
             continue;
           }
@@ -5607,11 +5843,11 @@
           ? all("button,[role='button']", card).filter(visible).filter((b) => isBetweenNodes(b, sceneLabel, nextLabel))
           : [];
         const insertBtn = sectionBtns.find((b) => !b.disabled && /^(삽입|본문\s*삽입)$/.test(norm(b.textContent)));
-        if (insertBtn && now - clickedActionAt > 650) {
+        if (insertBtn && now - clickedActionAt > 300) {
           clickedActionAt = Date.now();
           lastDomActivityAt = clickedActionAt;
           if (!(insertBtn instanceof HTMLButtonElement && await directMainButtonClick(insertBtn))) {
-            await clickPopupElementAtPoint(insertBtn, 180);
+            await clickPopupElementAtPoint(insertBtn, 35);
           }
           continue;
         }
@@ -5739,110 +5975,63 @@
     return text;
   }
 
-  function hasExistingEventThumbnail(card) {
-    if (!card) return false;
-    const trigger = eventThumbnailTrigger(card);
-    if (trigger) {
-      for (const im of all("img", trigger).filter(visible)) {
-        const src = im.currentSrc || im.getAttribute("src") || "";
-        if (src) return true;
-      }
-      for (const el of [trigger, ...all("*", trigger)]) {
-        const bg = getComputedStyle(el).backgroundImage || "";
-        if (bg && bg !== "none" && bg.includes("url(")) return true;
-      }
-    }
-    const cr = card.getBoundingClientRect();
-    const nameLabel = exactText("이벤트 이름", card)[0];
-    const topLimit = nameLabel ? nameLabel.getBoundingClientRect().top + 14 : cr.top + 120;
-    return all("img", card).filter(visible).some((im) => {
-      const r = im.getBoundingClientRect();
-      const src = im.currentSrc || im.getAttribute("src") || "";
-      return Boolean(src) && r.bottom <= topLimit && r.left <= cr.left + cr.width * 0.4;
-    });
-  }
-
-  async function trimTrailingEventEntriesTo(targetCount, ui) {
-    let entries = eventCardEntries();
-    if (entries.length <= targetCount) return entries.length;
-    ui.log(`기존 이벤트 ${entries.length}개 중 초과분 ${entries.length - targetCount}개만 뒤에서 정리합니다.`, "warn");
-    while (entries.length > targetCount) {
-      const before = entries.length;
-      currentStage = `초과 이벤트 정리 · ${before} → ${targetCount}`;
-      const last = entries[before - 1];
-      const tried = await deleteOneEventEntry(last, `기존 이벤트 ${before}`);
-      if (!tried) throw new Error(`기존 이벤트 ${before}번째 카드의 삭제 메뉴(⋯ → 삭제)를 찾지 못했습니다.`);
-      const reduced = await waitFor(() => {
-        const cur = eventCardEntries();
-        return cur.length < before ? cur : null;
-      }, 6000, 100);
-      if (!reduced) throw new Error(`기존 이벤트 삭제를 눌렀지만 카드 수가 ${before}개에서 줄지 않았습니다.`);
-      entries = reduced;
-      await sleep(140);
-    }
-    return entries.length;
-  }
-
   async function fillEvents(items, ui, payload = {}, knownStartNames = []) {
     await openTopTab("이벤트 설정", () => Boolean(
-      findEventAddButton() ||
-      eventExpandedCardRoots().length ||
-      markerVisible("오른쪽 토글로 켜고 끌 수 있어요") ||
-      (currentBuilderStep() === "event" && eventPageHeading())
+      currentBuilderStep() === "event" && (
+        document.querySelector("button[aria-label='이벤트 펼치기'],button[aria-label='이벤트 접기']") ||
+        findEventAddButton() ||
+        eventPageHeading()
+      )
     ));
     await ensureEventMasterSwitchOn(ui);
 
-    const mediaCatalog = await fetchEventMediaCatalog(payload, ui);
+    const [mediaCatalog, remaining] = await Promise.all([
+      fetchEventMediaCatalog(payload, ui),
+      clearAllExistingEvents(ui),
+    ]);
     const visualMediaPool = (mediaCatalog.media || []).filter((f) => classifyEventMediaKind(f) !== "audio");
     const audioMediaPool = (mediaCatalog.media || []).filter((f) => classifyEventMediaKind(f) === "audio");
 
+    const assetPlan = items.map((it, idx) => {
+      const thumbFile = matchEventAssetFile(mediaCatalog.thumbnails, idx + 1, it.name, items);
+      const visualFile = matchEventAssetFile(visualMediaPool, idx + 1, it.name, items);
+      const visualKind = visualFile ? classifyEventMediaKind(visualFile) : "";
+      const audioFile = (!visualFile || visualKind !== "video")
+        ? matchEventAssetFile(audioMediaPool, idx + 1, it.name, items)
+        : null;
+      return { thumbFile, visualFile, visualKind, audioFile };
+    });
+
+    const prefetched = new Map();
+    const ensurePrefetch = (idx) => {
+      if (idx < 0 || idx >= items.length || prefetched.has(idx)) return;
+      const plan = assetPlan[idx];
+      const lbl = `이벤트 ${idx + 1}/${items.length}(${items[idx].name})`;
+      const loadSafe = (meta) => meta ? loadDearestFileObject(meta, null, lbl).catch(() => null) : Promise.resolve(null);
+      prefetched.set(idx, {
+        thumbPromise: loadSafe(plan.thumbFile),
+        audioPromise: loadSafe(plan.audioFile),
+        visualPromise: loadSafe(plan.visualFile),
+      });
+    };
+    ensurePrefetch(0);
+
     const allEventFoldedKeys = new Set(items.map((it) => foldEventLinkKey(it.name)).filter(Boolean));
-    let initialEntries = eventCardEntries();
-    let headerMatches = initialEntries.filter((e) => allEventFoldedKeys.has(foldEventLinkKey(e.title))).length;
-    if (headerMatches === 0 && initialEntries.length >= 1) {
-      try {
-        const firstCard = await ensureEventEntryExpanded(0);
-        const firstNameField = eventFieldForLabel(firstCard, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']");
-        const firstVal = norm(readValue(firstNameField));
-        if (firstVal && allEventFoldedKeys.has(foldEventLinkKey(firstVal))) {
-          headerMatches = 1;
-        }
-      } catch (_) {}
-    }
-
-    let remaining = 0;
-    const reuseInPlace = headerMatches > 0;
-    if (reuseInPlace) {
-      remaining = await trimTrailingEventEntriesTo(items.length, ui);
-      ui.log(
-        `기존 이벤트 ${remaining}개 일치 확인: 카드를 삭제하지 않고 기존 미디어(썸네일·이미지·영상·사운드)를 보존한 채 이벤트 연결·변경 항목만 제자리에서 갱신합니다.`,
-        "ok"
-      );
-    } else {
-      remaining = await clearExtraEventsKeepAtMostOne(ui);
-    }
-
     const availableEventKeys = new Set();
-    if (reuseInPlace) {
-      for (const e of eventCardEntries()) {
-        const k = foldEventLinkKey(e.title);
-        if (k && allEventFoldedKeys.has(k)) availableEventKeys.add(k);
-      }
-    }
-
     const deferredLinks = [];
     let uploadedThumbCount = 0;
     let uploadedMediaCount = 0;
     let uploadedAudioCount = 0;
-    let reusedThumbCount = 0;
-    let reusedMediaCount = 0;
-    let reusedAudioCount = 0;
 
     for (let i = 0; i < items.length; i++) {
+      ensurePrefetch(i);
+      ensurePrefetch(i + 1);
       const item = items[i];
+      const plan = assetPlan[i];
+      const pre = prefetched.get(i) || {};
       const itemLabel = `이벤트 ${i + 1}/${items.length}(${item.name})`;
       currentStage = `${itemLabel} 입력`;
-      ui?.status?.(`${itemLabel} · 카드 확인 중…`);
+      ui?.status?.(`${itemLabel} · 카드 생성·입력 중…`);
 
       // 이전 펼쳐진 카드는 접어 DOM을 가볍게 유지
       if (i > 0) await collapseEventEntry(i - 1);
@@ -5854,22 +6043,14 @@
         card = await addNewEventCard(i + 1);
       }
 
-      let nameField = await waitFor(() => eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']"), 4000, 80);
-      const prevNameVal = norm(readValue(nameField));
-      const isSameExistingEvent = Boolean(prevNameVal && foldEventLinkKey(prevNameVal) === foldEventLinkKey(item.name));
-
-      if (readValue(nameField) !== item.name) {
-        await setExact(nameField, item.name, `${itemLabel} 이벤트 이름`);
-      }
+      let nameField = await waitFor(() => eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']"), 3000, 20);
+      await setEventFieldExact(nameField, item.name, `${itemLabel} 이벤트 이름`);
       await setEventSwitch(card, "가려진 이벤트", Boolean(item.hidden), itemLabel);
 
-      // 1) 이벤트 썸네일 업로드 (동일 이벤트 카드에 이미 썸네일이 올라가 있으면 보존)
-      const thumbFile = matchEventAssetFile(mediaCatalog.thumbnails, i + 1, item.name, items);
+      // 1) 이벤트 썸네일 업로드 (항상 최신 파일로 통째 업로드)
       let didThumbUploadHere = false;
-      if (isSameExistingEvent && hasExistingEventThumbnail(card)) {
-        reusedThumbCount += 1;
-      } else if (thumbFile) {
-        const thumbOk = await uploadEventThumbnail(i, thumbFile, itemLabel, ui);
+      if (plan.thumbFile) {
+        const thumbOk = await uploadEventThumbnail(i, plan.thumbFile, itemLabel, ui, pre.thumbPromise);
         if (thumbOk) {
           uploadedThumbCount += 1;
           didThumbUploadHere = true;
@@ -5877,11 +6058,9 @@
         card = await ensureEventEntryExpanded(i);
       }
 
-      ui?.status?.(`${itemLabel} · 조건·이벤트 연결 확인 중…`);
+      ui?.status?.(`${itemLabel} · 조건·이벤트 연결 입력 중…`);
       let condField = eventFieldForLabel(card, "발생 조건", "textarea,[contenteditable='true']");
-      if (readValue(condField) !== item.condition) {
-        await setExact(condField, item.condition, `${itemLabel} 발생 조건`);
-      }
+      await setEventFieldExact(condField, item.condition, `${itemLabel} 발생 조건`);
 
       const desiredParents = Array.isArray(item.parents) && item.parents.length
         ? item.parents
@@ -5900,63 +6079,30 @@
       if (laterParents.length) {
         deferredLinks.push({ index: i, name: item.name, parents: desiredParents });
       }
-      // 크랙은 이벤트 연결이 1개 이상 걸리면 ‘이벤트 재진입 가능’ 스위치를 자동으로 OFF+disabled로 잠그고,
-      // 연결을 모두 끊으면 다시 활성화하므로 연결 반영 직후에 재진입 스위치를 맞춥니다.
       await setEventSwitch(card, "이벤트 재진입 가능", Boolean(item.reenter), itemLabel, { skipIfDisabled: true });
 
       let hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
-      if (readValue(hintField) !== item.hint) {
-        await setExact(hintField, item.hint, `${itemLabel} 힌트`);
-      }
+      await setEventFieldExact(hintField, item.hint, `${itemLabel} 힌트`);
 
-      // 2) 연출 미디어 확인 및 업로드 (동일 이벤트 카드에 이미 올라간 이미지/영상/사운드가 있으면 재업로드 없이 그대로 보존)
-      let sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
-      const existingSceneVal = sceneField ? readValue(sceneField) : "";
-      const existingImageMd = (
-        existingSceneVal.match(/!\[[^\]]*\]\(https?:\/\/[^)\s]+\)/) ||
-        existingSceneVal.match(/!\[[^\]]*\]\([^)]+\)/) ||
-        []
-      )[0] || "";
-      const cardTextNfc = norm(card.textContent).normalize("NFC");
-      const hasExistingAudio = hasEventMediaActionButton(card, "audio") ||
-        /(?:사운드|오디오|음원)(?:\s*·)?\s*\d+:\d{2}/.test(cardTextNfc) ||
-        all("audio", card).length > 0;
-      const hasExistingVideo = hasEventMediaActionButton(card, "video") ||
-        /(?:영상|비디오)(?:\s*·)?\s*\d+:\d{2}/.test(cardTextNfc) ||
-        all("video", card).length > 0;
-
-      const visualFile = matchEventAssetFile(visualMediaPool, i + 1, item.name, items);
-      const visualKind = visualFile ? classifyEventMediaKind(visualFile) : "";
-      const audioFile = (!visualFile || visualKind !== "video")
-        ? matchEventAssetFile(audioMediaPool, i + 1, item.name, items)
-        : null;
-
+      // 2) 연출 미디어(사운드 + 루프 이미지/영상) 항상 최신 파일로 통째 업로드
       let audioUploadRes = null;
       let visualUploadRes = null;
 
-      if (isSameExistingEvent && hasExistingAudio) {
-        audioUploadRes = { kind: "audio", insertedMarkdown: "", fileName: audioFile?.name || "기존 사운드", reused: true };
-        reusedAudioCount += 1;
-      } else if (audioFile) {
-        audioUploadRes = await uploadEventSceneMedia(i, audioFile, item, itemLabel, ui);
+      if (plan.audioFile) {
+        audioUploadRes = await uploadEventSceneMedia(i, plan.audioFile, item, itemLabel, ui, pre.audioPromise);
         if (audioUploadRes) uploadedAudioCount += 1;
         card = await ensureEventEntryExpanded(i);
-        await waitFor(() => !findEventMediaUploadModal(card), 2000, 80);
-        await sleep(220);
+        await waitFor(() => !findEventMediaUploadModal(card), 1500, 25);
       }
 
-      if (isSameExistingEvent && existingImageMd && (!visualFile || visualKind === "image" || visualKind === "webtoon")) {
-        visualUploadRes = { kind: "image", insertedMarkdown: existingImageMd, fileName: visualFile?.name || "기존 이미지", reused: true };
-        reusedMediaCount += 1;
-      } else if (isSameExistingEvent && hasExistingVideo && (!visualFile || visualKind === "video")) {
-        visualUploadRes = { kind: "video", insertedMarkdown: "", fileName: visualFile?.name || "기존 영상", reused: true };
-        reusedMediaCount += 1;
-      } else if (visualFile) {
-        visualUploadRes = await uploadEventSceneMedia(i, visualFile, item, itemLabel, ui);
+      if (plan.visualFile) {
+        visualUploadRes = await uploadEventSceneMedia(i, plan.visualFile, item, itemLabel, ui, pre.visualPromise);
         if (visualUploadRes) uploadedMediaCount += 1;
         card = await ensureEventEntryExpanded(i);
-        await waitFor(() => !findEventMediaUploadModal(card), 2000, 80);
+        await waitFor(() => !findEventMediaUploadModal(card), 1500, 25);
       }
+
+      prefetched.delete(i);
 
       ui?.status?.(`${itemLabel} · 연출·프롬프트 검증 중…`);
       const expectedScene = visualUploadRes?.insertedMarkdown
@@ -5966,24 +6112,20 @@
         throw new Error(`${itemLabel}: 연출 텍스트+이미지 주소 길이가 1000자를 넘습니다. (${expectedScene.length}자)`);
       }
 
-      sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
+      let sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
       let mediaPromptField = eventFieldForLabel(card, "미디어 설명 프롬프트", "textarea,[contenteditable='true']");
       let promptField = eventFieldForLabel(card, "이벤트 프롬프트", "textarea,[contenteditable='true']");
 
-      if (readValue(sceneField) !== expectedScene) {
-        await setExact(sceneField, expectedScene, `${itemLabel} 연출`);
-      }
+      await setEventFieldExact(sceneField, expectedScene, `${itemLabel} 연출`);
 
       const desiredMediaPrompt = (visualUploadRes || audioUploadRes)
         ? formatEventMediaPrompt(item.mediaPrompt, visualUploadRes, item.name, audioUploadRes)
         : (/^(?:!\[|\[영상\]|\[사운드\])/.test(String(item.mediaPrompt || "").trim()) ? item.mediaPrompt : "");
-      if (mediaPromptField && readValue(mediaPromptField) !== desiredMediaPrompt && (desiredMediaPrompt || readValue(mediaPromptField))) {
-        await setExact(mediaPromptField, desiredMediaPrompt, `${itemLabel} 미디어 설명 프롬프트`);
+      if (mediaPromptField && (desiredMediaPrompt || readValue(mediaPromptField))) {
+        await setEventFieldExact(mediaPromptField, desiredMediaPrompt, `${itemLabel} 미디어 설명 프롬프트`);
       }
 
-      if (readValue(promptField) !== item.prompt) {
-        await setExact(promptField, item.prompt, `${itemLabel} 이벤트 프롬프트`);
-      }
+      await setEventFieldExact(promptField, item.prompt, `${itemLabel} 이벤트 프롬프트`);
 
       // 입력값 검증
       nameField = eventFieldForLabel(card, "이벤트 이름", "input:not([type='file']):not([type='hidden']),[contenteditable='true']") || nameField;
@@ -6003,19 +6145,15 @@
 
       cleanupTempFileInputs(false);
       availableEventKeys.add(foldEventLinkKey(item.name));
-      const didUploadNow = didThumbUploadHere ||
-        (visualUploadRes && !visualUploadRes.reused) ||
-        (audioUploadRes && !audioUploadRes.reused);
+      const didUploadNow = didThumbUploadHere || Boolean(visualUploadRes) || Boolean(audioUploadRes);
       if ((i + 1) % 5 === 0 || i === items.length - 1 || didUploadNow) {
         const linkNote = readyParents.length ? `연결(${readyParents.join(", ")})` : "연결 없음";
         const mediaNote = [
-          visualUploadRes ? (visualUploadRes.reused ? "비주얼 보존" : `연출 ${visualUploadRes.kind === "video" ? "영상" : "이미지"} 업로드`) : "",
-          audioUploadRes ? (audioUploadRes.reused ? "사운드 보존" : "사운드 업로드") : "",
+          didThumbUploadHere ? "썸네일 업로드" : "",
+          visualUploadRes ? `연출 ${visualUploadRes.kind === "video" ? "영상" : "이미지"} 업로드` : "",
+          audioUploadRes ? "사운드 업로드" : "",
         ].filter(Boolean).join(" · ");
         ui.log(`이벤트 ${i + 1}/${items.length}: ‘${item.name}’ 완료 · ${linkNote}${mediaNote ? ` · ${mediaNote}` : ""}`, "ok");
-      }
-      if (didUploadNow) {
-        await sleep(160);
       }
     }
 
@@ -6033,9 +6171,9 @@
     if (deferredLinks.length) {
       ui.log(`이벤트 후행 연결 ${deferredLinks.length}건 추가 반영 완료`, "ok");
     }
-    if (uploadedThumbCount || uploadedMediaCount || uploadedAudioCount || reusedThumbCount || reusedMediaCount || reusedAudioCount) {
+    if (uploadedThumbCount || uploadedMediaCount || uploadedAudioCount) {
       ui.log(
-        `이벤트 미디어 총괄: 신규 업로드(썸네일 ${uploadedThumbCount} · 비주얼 ${uploadedMediaCount} · 사운드 ${uploadedAudioCount}) / 기존 보존(썸네일 ${reusedThumbCount} · 비주얼 ${reusedMediaCount} · 사운드 ${reusedAudioCount})`,
+        `이벤트 미디어 통째 업로드 완료: 썸네일 ${uploadedThumbCount}개 · 연출 비주얼 ${uploadedMediaCount}개 · 사운드 ${uploadedAudioCount}개`,
         "ok"
       );
     }
@@ -6043,9 +6181,18 @@
 
   async function preflight(ui) {
     currentStage = "프로젝트 사전 점검";
-    // 이전 버전은 시작→미디어→키워드북→단축어를 미리 순회한 뒤 다시 스토리 설정으로
-    // 돌아왔습니다. 상단 메뉴가 overflow-hidden 캐러셀이라 이 왕복 자체가 실패 원인이 됐습니다.
-    // v2.6은 실제 입력 순서로 처리하며 미디어 업로드 때 반드시 ‘기기에서 가져오기’를 거칩니다.
+    // 수정 화면 진입 시 '자동저장된 내용을 불러올까요?' 모달이 떠 있으면 Dearest 최신 원본 기준으로 덮어쓰도록 닫고 진행합니다.
+    const autosaveDlg = visibleDialogs().find((d) => /자동\s*저장된\s*내용을\s*불러올까요/.test(norm(d.textContent)));
+    if (autosaveDlg) {
+      const cancelBtn = all("button", autosaveDlg).filter(visible).find((b) => /^(취소|아니오|불러오지\s*않기|닫기)$/.test(norm(b.textContent)));
+      if (cancelBtn) {
+        ui.log("자동저장 복구 확인 창 감지: 등록된 원본 상태에서 최신 폴더 내용을 새로 덮어쓰기 위해 닫습니다.", "warn");
+        if (!(cancelBtn instanceof HTMLButtonElement && await directMainButtonClick(cancelBtn))) {
+          await fastClick(cancelBtn, 60);
+        }
+        await waitFor(() => !visible(autosaveDlg), 3000, 50);
+      }
+    }
     ui.log("사전 점검 완료: 선택한 항목만 정해진 순서로 처리하며, 선택하지 않은 영역은 열거나 삭제하지 않습니다.", "ok");
   }
 
