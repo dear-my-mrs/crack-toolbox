@@ -1,34 +1,49 @@
 (() => {
-  if (window.__CRACK_TXT_FILE_BRIDGE_V30__) return;
-  window.__CRACK_TXT_FILE_BRIDGE_V30__ = true;
-  document.documentElement.dataset.crackTxtBridgeReady = "1";
-
-  const originalClick = HTMLInputElement.prototype.click;
-  let armedUntil = 0;
-
-  window.addEventListener("message", (event) => {
-    if (event.source !== window) return;
-    if (event.data?.type === "CRACK_TXT_ARM_FILE_CAPTURE_V2") {
-      const requestId = event.data.requestId;
-      armedUntil = Date.now() + 5000;
-      window.postMessage({ type: "CRACK_TXT_FILE_CAPTURE_ARMED_V2", requestId }, "*");
-    }
-  });
-
-  HTMLInputElement.prototype.click = function (...args) {
-    if (this.type === "file" && Date.now() < armedUntil) {
-      armedUntil = 0;
-      if (!this.isConnected && document.body) {
-        this.style.display = "none";
-        this.dataset.crackTxtTempAttached = "1";
-        document.body.appendChild(this);
-      }
-      this.dataset.crackTxtCapturedFileInput = "1";
-      window.postMessage({ type: "CRACK_TXT_FILE_INPUT_CAPTURED_V2" }, "*");
-      return;
-    }
-    return originalClick.apply(this, args);
+  const syncBridgeReady = () => {
+    document.documentElement.dataset.crackTxtBridgeReady = "1";
+    document.documentElement.dataset.crackTxtBridgeVersion = "31";
   };
+
+  function cleanupTempFileInputs(keepCaptured = false) {
+    for (const el of document.querySelectorAll("input[type='file'][data-crack-txt-temp-attached='1']")) {
+      if (keepCaptured && el.dataset.crackTxtCapturedFileInput === "1") continue;
+      try { el.value = ""; } catch (_) {}
+      try { el.remove(); } catch (_) {}
+    }
+  }
+
+  if (!window.__CRACK_TXT_FILE_BRIDGE_V30__) {
+    window.__CRACK_TXT_FILE_BRIDGE_V30__ = true;
+    syncBridgeReady();
+
+    const originalClick = HTMLInputElement.prototype.click;
+    let armedUntil = 0;
+
+    window.addEventListener("message", (event) => {
+      if (event.source !== window) return;
+      if (event.data?.type === "CRACK_TXT_ARM_FILE_CAPTURE_V2") {
+        const requestId = event.data.requestId;
+        cleanupTempFileInputs(false);
+        armedUntil = Date.now() + 5000;
+        window.postMessage({ type: "CRACK_TXT_FILE_CAPTURE_ARMED_V2", requestId }, "*");
+      }
+    });
+
+    HTMLInputElement.prototype.click = function (...args) {
+      if (this.type === "file" && Date.now() < armedUntil) {
+        armedUntil = 0;
+        if (!this.isConnected && document.body) {
+          this.style.display = "none";
+          this.dataset.crackTxtTempAttached = "1";
+          document.body.appendChild(this);
+        }
+        this.dataset.crackTxtCapturedFileInput = "1";
+        window.postMessage({ type: "CRACK_TXT_FILE_INPUT_CAPTURED_V2" }, "*");
+        return;
+      }
+      return originalClick.apply(this, args);
+    };
+  }
 
 
   function visible(el) {
@@ -189,5 +204,190 @@
     }
   });
 
+  if (!window.__CRACK_TXT_FILE_BRIDGE_V31__) {
+    window.__CRACK_TXT_FILE_BRIDGE_V31__ = true;
+    syncBridgeReady();
 
+    window.addEventListener("message", (event) => {
+      if (event.source !== window) return;
+      if (event.data?.type === "CRACK_TXT_CLEANUP_TEMP_INPUTS_V31") {
+        cleanupTempFileInputs(Boolean(event.data.keepCaptured));
+        return;
+      }
+      if (event.data?.type === "CRACK_TXT_ARM_FILE_CAPTURE_V2") {
+        cleanupTempFileInputs(false);
+        return;
+      }
+      if (event.data?.type === "CRACK_TXT_DIRECT_ELEMENT_CLICK_V31") {
+        const { requestId, token } = event.data;
+        const selectorToken = CSS.escape(String(token || ""));
+        const el = document.querySelector(`[data-crack-txt-direct-el-token="${selectorToken}"]`);
+        if (!(el instanceof HTMLElement)) {
+          window.postMessage({ type: "CRACK_TXT_DIRECT_ELEMENT_CLICK_RESULT_V31", requestId, ok: false, reason: "element-not-found" }, "*");
+          return;
+        }
+        try {
+          el.focus?.({ preventScroll: true });
+          HTMLElement.prototype.click.call(el);
+          window.postMessage({ type: "CRACK_TXT_DIRECT_ELEMENT_CLICK_RESULT_V31", requestId, ok: true }, "*");
+        } catch (error) {
+          window.postMessage({ type: "CRACK_TXT_DIRECT_ELEMENT_CLICK_RESULT_V31", requestId, ok: false, reason: String(error?.message || error) }, "*");
+        }
+      }
+    });
+
+    const uploadState = {
+      seq: 0,
+      active: 0,
+      doneSeq: 0,
+      errSeq: 0,
+      lastStartAt: 0,
+      lastDoneAt: 0,
+      lastErrAt: 0,
+      lastErrStatus: 0,
+      lastErrMsg: "",
+    };
+
+    const syncUploadState = () => {
+      try {
+        document.documentElement.dataset.crackTxtUploadState = JSON.stringify(uploadState);
+      } catch (_) {}
+    };
+    syncUploadState();
+
+    const extractUploadErrMsg = (rawText, status) => {
+      const raw = String(rawText || "").trim();
+      if (raw) {
+        try {
+          const parsed = JSON.parse(raw);
+          const msg = parsed?.message || parsed?.error?.message || parsed?.error || parsed?.detail || "";
+          const flat = Array.isArray(msg) ? msg.join(", ") : String(msg || "");
+          if (flat.trim()) return flat.replace(/\s+/g, " ").trim().slice(0, 140);
+        } catch (_) {}
+        if (!/^<!doctype|^<html/i.test(raw)) {
+          return raw.replace(/\s+/g, " ").slice(0, 140);
+        }
+      }
+      return status ? `HTTP ${status}` : "네트워크 오류";
+    };
+
+    const isLikelyMediaUploadRequest = (method, url, body) => {
+      const m = String(method || "GET").toUpperCase();
+      if (m !== "POST" && m !== "PUT") return false;
+      const isBinary =
+        (typeof FormData !== "undefined" && body instanceof FormData) ||
+        (typeof Blob !== "undefined" && body instanceof Blob) ||
+        (typeof ArrayBuffer !== "undefined" && (body instanceof ArrayBuffer || ArrayBuffer.isView(body)));
+      if (isBinary) return true;
+      const u = String(url || "");
+      if (!u) return false;
+      if (/\/stories\/(?:me\/)?[0-9a-f]{16,}(?:\?|$)/i.test(u) && !/upload|media|file|image|video|audio|sound|presign/i.test(u)) {
+        return false;
+      }
+      return /(?:\/|[._-])(upload|uploads|media|medias|files?|assets?|presign\w*|signed[\w-]*url|images?|videos?|audios?|sounds?|s3|r2\.cloudflarestorage|amazonaws\.com|storage\.googleapis\.com)(?:\/|[.?_-]|$)/i.test(u);
+    };
+
+    if (typeof window.fetch === "function") {
+      const origFetch = window.fetch;
+      window.fetch = function (...args) {
+        let method = "GET";
+        let url = "";
+        let body = null;
+        try {
+          const [input, init] = args;
+          if (typeof Request !== "undefined" && input instanceof Request) {
+            method = init?.method || input.method || "GET";
+            url = input.url || "";
+            body = init?.body ?? null;
+          } else {
+            method = init?.method || "GET";
+            url = String(input || "");
+            body = init?.body ?? null;
+          }
+        } catch (_) {}
+
+        const tracked = isLikelyMediaUploadRequest(method, url, body);
+        const promise = origFetch.apply(this, args);
+        if (!tracked) return promise;
+
+        uploadState.seq += 1;
+        uploadState.active += 1;
+        uploadState.lastStartAt = Date.now();
+        syncUploadState();
+
+        promise.then(
+          (res) => {
+            uploadState.active = Math.max(0, uploadState.active - 1);
+            if (res && !res.ok) {
+              uploadState.errSeq += 1;
+              uploadState.lastErrStatus = Number(res.status) || 0;
+              uploadState.lastErrAt = Date.now();
+              uploadState.lastErrMsg = `HTTP ${res.status}`;
+              syncUploadState();
+              try {
+                res.clone().text().then((txt) => {
+                  uploadState.lastErrMsg = extractUploadErrMsg(txt, res.status);
+                  syncUploadState();
+                }).catch(() => {});
+              } catch (_) {}
+            } else {
+              uploadState.doneSeq += 1;
+              uploadState.lastDoneAt = Date.now();
+              syncUploadState();
+            }
+          },
+          (err) => {
+            uploadState.active = Math.max(0, uploadState.active - 1);
+            uploadState.errSeq += 1;
+            uploadState.lastErrStatus = 0;
+            uploadState.lastErrAt = Date.now();
+            uploadState.lastErrMsg = String(err?.message || err || "네트워크 전송 실패").slice(0, 140);
+            syncUploadState();
+          }
+        );
+        return promise;
+      };
+    }
+
+    if (typeof XMLHttpRequest !== "undefined") {
+      const origOpen = XMLHttpRequest.prototype.open;
+      const origSend = XMLHttpRequest.prototype.send;
+      XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        try {
+          this.__crackUploadMethod = method;
+          this.__crackUploadUrl = String(url || "");
+        } catch (_) {}
+        return origOpen.call(this, method, url, ...rest);
+      };
+      XMLHttpRequest.prototype.send = function (body) {
+        const tracked = isLikelyMediaUploadRequest(this.__crackUploadMethod, this.__crackUploadUrl, body);
+        if (tracked) {
+          uploadState.seq += 1;
+          uploadState.active += 1;
+          uploadState.lastStartAt = Date.now();
+          syncUploadState();
+          this.addEventListener("loadend", () => {
+            uploadState.active = Math.max(0, uploadState.active - 1);
+            const st = Number(this.status) || 0;
+            if (st >= 200 && st < 400) {
+              uploadState.doneSeq += 1;
+              uploadState.lastDoneAt = Date.now();
+            } else {
+              uploadState.errSeq += 1;
+              uploadState.lastErrStatus = st;
+              uploadState.lastErrAt = Date.now();
+              let rawText = "";
+              try {
+                if (!this.responseType || this.responseType === "text") rawText = this.responseText || "";
+                else if (this.responseType === "json" && this.response) rawText = JSON.stringify(this.response);
+              } catch (_) {}
+              uploadState.lastErrMsg = extractUploadErrMsg(rawText, st);
+            }
+            syncUploadState();
+          }, { once: true });
+        }
+        return origSend.call(this, body);
+      };
+    }
+  }
 })();
