@@ -1,8 +1,19 @@
 (() => {
-  if (window.__CRACK_TXT_AUTOFILL_V51__) return;
+  const EXT_VER = (() => {
+    try { return globalThis.chrome?.runtime?.getManifest?.()?.version || "1.9.9"; } catch (_) { return "1.9.9"; }
+  })();
+  const LOAD_TAG = `${globalThis.chrome?.runtime?.id || "ext"}@${EXT_VER}`;
+  if (window.__CRACK_TXT_AUTOFILL_LOADED_TAG__ === LOAD_TAG && window.__CRACK_TXT_AUTOFILL_API__?.version === EXT_VER) return;
+  window.__CRACK_TXT_AUTOFILL_LOADED_TAG__ = LOAD_TAG;
   window.__CRACK_TXT_AUTOFILL_V51__ = true;
 
-  const P = globalThis.CrackTxtParser;
+  const P = new Proxy({}, {
+    get(_target, prop) {
+      const cur = globalThis.CrackTxtParser;
+      const val = cur?.[prop];
+      return typeof val === "function" ? val.bind(cur) : val;
+    },
+  });
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   const norm = (value) => String(value ?? "").replace(/\s+/g, " ").trim();
   const all = (selector, root = document) => [...root.querySelectorAll(selector)];
@@ -3403,7 +3414,7 @@
         const r = el.getBoundingClientRect();
         if (r.width < 260 || r.height < 26 || r.height > 148) return false;
         const txt = norm(el.textContent);
-        if (/\.(?:mp4|webm|mov|mp3|wav|m4a)\b|(?:영상|사운드)\s*·\s*\d+:\d{2}/i.test(txt)) return false;
+        if (/\.(?:mp4|webm|mov|mp3|wav|m4a)\b|(?:영상|사운드|비디오|오디오)(?:\s*·)?\s*\d+:\d{2}/i.test(txt)) return false;
         if (exactText("발생 조건", el).length && exactText("이벤트 프롬프트", el).length) return false;
         for (const exp of expandedRootsForFilter) {
           if (!exp.contains(el)) continue;
@@ -3564,10 +3575,25 @@
     return null;
   }
 
-  async function setEventSwitch(card, labelText, desired, itemLabel) {
+  function isEventSwitchDisabled(sw) {
+    if (!sw) return false;
+    for (const el of [sw.clickEl, sw.stateEl]) {
+      if (!el) continue;
+      if (el.disabled) return true;
+      if (el.getAttribute?.("aria-disabled") === "true") return true;
+      if (el.hasAttribute?.("disabled") || el.hasAttribute?.("data-disabled")) return true;
+    }
+    return false;
+  }
+
+  async function setEventSwitch(card, labelText, desired, itemLabel, { skipIfDisabled = false } = {}) {
     let sw = eventSwitchForLabel(card, labelText);
     if (!sw) throw new Error(`${itemLabel}: ‘${labelText}’ 스위치를 찾지 못했습니다.`);
-    if (isSwitchOn(sw) === desired) return;
+    if (skipIfDisabled && isEventSwitchDisabled(sw)) return { skippedDisabled: true };
+    if (isSwitchOn(sw) === desired) return { ok: true };
+    if (isEventSwitchDisabled(sw)) {
+      throw new Error(`${itemLabel}: ‘${labelText}’ 스위치가 비활성(disabled) 상태라 ${desired ? "ON" : "OFF"}으로 바꿀 수 없습니다.`);
+    }
 
     // 1차: Radix <button role="switch">는 MAIN world 직접 클릭이 가장 빠르고 정확함 (100개 연속 처리 속도 최적화)
     if (sw.clickEl instanceof HTMLButtonElement) {
@@ -3575,28 +3601,37 @@
     }
     let ok = await waitFor(() => {
       const fresh = eventSwitchForLabel(card, labelText) || sw;
+      if (skipIfDisabled && isEventSwitchDisabled(fresh)) return true;
       return isSwitchOn(fresh) === desired ? true : null;
     }, 320, 40);
 
     // 2차: 아직 안 바뀌었을 때만 실제 마우스 신뢰 클릭 폴백
     if (!ok) {
       sw = eventSwitchForLabel(card, labelText) || sw;
+      if (skipIfDisabled && isEventSwitchDisabled(sw)) return { skippedDisabled: true };
       sw.clickEl.scrollIntoView({ block: "center", inline: "nearest" });
       await click(sw.clickEl, 130);
       ok = await waitFor(() => {
         const fresh = eventSwitchForLabel(card, labelText) || sw;
+        if (skipIfDisabled && isEventSwitchDisabled(fresh)) return true;
         return isSwitchOn(fresh) === desired ? true : null;
       }, 1400, 60);
     }
 
     if (!ok) {
       sw = eventSwitchForLabel(card, labelText) || sw;
+      if (skipIfDisabled && isEventSwitchDisabled(sw)) return { skippedDisabled: true };
       if (sw.stateEl && sw.stateEl !== sw.clickEl) {
         try { HTMLElement.prototype.click.call(sw.stateEl); } catch (_) {}
       }
-      ok = await waitFor(() => isSwitchOn(eventSwitchForLabel(card, labelText) || sw) === desired ? true : null, 1200, 60);
+      ok = await waitFor(() => {
+        const fresh = eventSwitchForLabel(card, labelText) || sw;
+        if (skipIfDisabled && isEventSwitchDisabled(fresh)) return true;
+        return isSwitchOn(fresh) === desired ? true : null;
+      }, 1200, 60);
       if (!ok) throw new Error(`${itemLabel}: ‘${labelText}’ 스위치를 ${desired ? "ON" : "OFF"}으로 바꾸지 못했습니다.`);
     }
+    return { ok: true };
   }
 
   function eventLinkSectionBounds(card) {
@@ -3632,15 +3667,61 @@
     return /^(?:전체시작설정|모든시작설정|시작설정전체|전시작설정|allstarts?)$/i.test(k);
   }
 
+  function isEventLinkHelpButton(btn) {
+    if (!(btn instanceof Element)) return false;
+    const label = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""}`;
+    if (/도움말|안내|툴팁|help|info/i.test(label)) return true;
+    if (btn.getAttribute("aria-haspopup") === "dialog" && !/이벤트\s*선택/.test(norm(btn.textContent))) {
+      const r = btn.getBoundingClientRect();
+      if (r.width <= 40 && r.height <= 40) return true;
+    }
+    return false;
+  }
+
+  // 크랙 실제 DOM: 연결된 각 항목은 `<button aria-label="<항목명> 연결 끊기">항목명<svg>×</svg></button>` 형태
+  function extractEventLinkSelfChip(btn, trigger = null) {
+    if (!(btn instanceof Element) || !visible(btn) || btn === trigger) return null;
+    if (isEventLinkHelpButton(btn)) return null;
+    if (btn.matches("[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu']")) return null;
+    const rawTxt = norm(btn.textContent).replace(/[×✕✖]+$/g, "").trim();
+    if (/^이벤트\s*선택$/i.test(rawTxt)) return null;
+
+    const aria = norm(`${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""}`);
+    const mUnlink = aria.match(/^(.+?)\s*(?:연결\s*끊기|연결\s*해제|선택\s*해제)$/);
+    if (mUnlink) {
+      const chipName = rawTxt || norm(mUnlink[1]);
+      if (chipName && !isEventLinkUnsetText(chipName)) {
+        return { text: chipName, key: foldEventLinkKey(chipName), removeBtn: btn };
+      }
+    }
+
+    const r = btn.getBoundingClientRect();
+    if (
+      rawTxt &&
+      !isEventLinkUnsetText(rawTxt) &&
+      !/^어느\s*이벤트\s*다음에/.test(rawTxt) &&
+      !/^[?？×✕✖xX]$/.test(rawTxt) &&
+      r.height >= 18 &&
+      r.height <= 44 &&
+      !btn.hasAttribute("aria-expanded") &&
+      (Boolean(btn.querySelector("svg")) || /삭제|제거|지우기|해제|끊기|remove|clear|close/i.test(aria))
+    ) {
+      return { text: rawTxt, key: foldEventLinkKey(rawTxt), removeBtn: btn };
+    }
+    return null;
+  }
+
   function isEventLinkChipRemoveButton(btn) {
     if (!(btn instanceof Element) || !visible(btn)) return false;
+    if (isEventLinkHelpButton(btn)) return false;
     if (btn.matches("[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu'],[aria-expanded]")) return false;
+    if (extractEventLinkSelfChip(btn)) return true;
     const label = `${btn.getAttribute("aria-label") || ""} ${btn.getAttribute("title") || ""}`;
-    if (/삭제|제거|지우기|해제|remove|clear|close/i.test(label)) return true;
+    if (/연결\s*끊기|삭제|제거|지우기|해제|remove|clear|close/i.test(label)) return true;
     const r = btn.getBoundingClientRect();
     const txt = norm(btn.textContent);
     if (r.width <= 38 && r.height <= 38 && (/^[×✕✖xX]$/.test(txt) || (!txt && btn.querySelector("svg")))) {
-      return !/도움말|안내|툴팁|help|info/i.test(label);
+      return true;
     }
     return false;
   }
@@ -3649,20 +3730,19 @@
     if (!card) return null;
     const { label, nextBoundary } = eventLinkSectionBounds(card);
     if (label) {
-      // 1순위: DOM 문서 순서 기반 ('이벤트 연결' 뒤 ~ '힌트' 앞의 선택 드롭다운 버튼)
+      // 1순위: DOM 문서 순서 기반 ('이벤트 연결' 뒤 ~ '힌트' 앞의 '이벤트 선택' 드롭다운 버튼)
       const between = all("button,[role='button'],[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu']", card)
         .filter(visible)
         .filter((b) => !isChatPreviewElement(b) && isBetweenNodes(b, label, nextBoundary))
-        .filter((b) => !isEventLinkChipRemoveButton(b))
+        .filter((b) => !isEventLinkHelpButton(b) && !isEventLinkChipRemoveButton(b))
         .filter((b) => {
           const r = b.getBoundingClientRect();
-          // '?' 툴팁 아이콘 및 작은 칩 삭제(×) 아이콘 제외
           return r.width >= 52 && r.height >= 24;
         });
       if (between.length) {
         const semantic = between.find((b) =>
-          b.matches("[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu'],[aria-expanded],[data-slot*='trigger']") ||
-          /이벤트\s*선택/.test(norm(b.textContent))
+          b.matches("[role='combobox'],[aria-haspopup='listbox'],[aria-haspopup='menu'],[data-slot*='trigger']") ||
+          /^이벤트\s*선택$/.test(norm(b.textContent))
         );
         if (semantic) return semantic;
         return between
@@ -3674,7 +3754,7 @@
     // 2순위: 카드 내 '이벤트 선택' 문구 컨트롤 직접 매칭 폴백
     const byText = all("button,[role='button'],[role='combobox']", card)
       .filter(visible)
-      .filter((b) => !isChatPreviewElement(b))
+      .filter((b) => !isChatPreviewElement(b) && !isEventLinkHelpButton(b))
       .find((b) => /^이벤트\s*선택/.test(norm(b.textContent)));
     if (byText) return byText;
 
@@ -3685,7 +3765,7 @@
         if (exactText("발생 조건", node).length || exactText("힌트", node).length) break;
         const btns = all("button,[role='button'],[role='combobox'],[aria-haspopup]", node)
           .filter(visible)
-          .filter((b) => !isEventLinkChipRemoveButton(b))
+          .filter((b) => !isEventLinkHelpButton(b) && !isEventLinkChipRemoveButton(b))
           .filter((b) => {
             const r = b.getBoundingClientRect();
             return r.width >= 52 && r.height >= 24;
@@ -3720,30 +3800,35 @@
   function readEventLinkState(card) {
     const trigger = eventLinkTrigger(card);
     const { label, nextBoundary } = eventLinkSectionBounds(card);
-    const lr = label ? label.getBoundingClientRect() : null;
     const chipsWithRemove = [];
-    const seenChipBoxes = new Set();
+    const seenChipNodes = new Set();
 
     if (label) {
-      const rmBtns = all("button,[role='button']", card)
-        .filter((b) => b !== trigger && isBetweenNodes(b, label, nextBoundary) && isEventLinkChipRemoveButton(b))
-        .filter((b) => {
-          if (!lr) return true;
-          const br = b.getBoundingClientRect();
-          return br.top >= lr.bottom - 4 || br.left > lr.right + 48;
-        });
+      const candBtns = all("button,[role='button']", card)
+        .filter((b) => b !== trigger && isBetweenNodes(b, label, nextBoundary) && !isEventLinkHelpButton(b) && visible(b));
 
-      for (const rm of rmBtns) {
+      // 1순위: 크랙 실제 구조 — 칩 자체가 `<button aria-label="<이름> 연결 끊기">이름<svg></svg></button>`
+      for (const b of candBtns) {
+        const selfChip = extractEventLinkSelfChip(b, trigger);
+        if (selfChip && selfChip.key && !seenChipNodes.has(b)) {
+          seenChipNodes.add(b);
+          chipsWithRemove.push(selfChip);
+        }
+      }
+
+      // 2순위 폴백: 래퍼 안의 작은 삭제(×) 아이콘 버튼 구조
+      const iconRmBtns = candBtns.filter((b) => !seenChipNodes.has(b) && isEventLinkChipRemoveButton(b));
+      for (const rm of iconRmBtns) {
         let chipBox = rm.parentElement;
         for (let d = 0; chipBox && chipBox !== card && d < 3; d++, chipBox = chipBox.parentElement) {
           const cr = chipBox.getBoundingClientRect();
           if (cr.height > 54 || cr.width > 380) break;
-          const innerRms = rmBtns.filter((other) => chipBox.contains(other));
+          const innerRms = iconRmBtns.filter((other) => chipBox.contains(other));
           if (innerRms.length !== 1) break;
           const rawChipText = norm(chipBox.textContent).replace(/[×✕✖]+$/g, "").trim();
           if (rawChipText && !isEventLinkUnsetText(rawChipText) && !/^어느 이벤트 다음에/.test(rawChipText)) {
-            if (!seenChipBoxes.has(chipBox)) {
-              seenChipBoxes.add(chipBox);
+            if (!seenChipNodes.has(chipBox)) {
+              seenChipNodes.add(chipBox);
               chipsWithRemove.push({
                 text: rawChipText,
                 key: foldEventLinkKey(rawChipText),
@@ -3776,11 +3861,13 @@
 
     const tokenKeys = new Set();
     for (const c of chipsWithRemove) if (c.key) tokenKeys.add(c.key);
-    for (const tok of leafTokens) {
-      const stripped = tok.replace(/\s*외\s*\d+\s*개.*$/, "").trim();
-      for (const piece of stripped.split(/\s*[|,、]\s*/)) {
-        const k = foldEventLinkKey(piece);
-        if (k && !isEventLinkUnsetText(piece)) tokenKeys.add(k);
+    if (chipsWithRemove.length === 0) {
+      for (const tok of leafTokens) {
+        const stripped = tok.replace(/\s*외\s*\d+\s*개.*$/, "").trim();
+        for (const piece of stripped.split(/\s*[|,、]\s*/)) {
+          const k = foldEventLinkKey(piece);
+          if (k && !isEventLinkUnsetText(piece)) tokenKeys.add(k);
+        }
       }
     }
 
@@ -3792,7 +3879,7 @@
       const mExtra = fullText.match(/외\s*(\d+)\s*개/);
       if (mTotal) estimatedCount = Number(mTotal[1]) || 0;
       else if (mExtra) estimatedCount = 1 + (Number(mExtra[1]) || 0);
-      else estimatedCount = Math.max(1, tokenKeys.size);
+      else estimatedCount = tokenKeys.size;
     }
 
     return {
@@ -3803,7 +3890,7 @@
       tokenKeys,
       hasSummaryOverflow,
       estimatedCount,
-      isUnset: estimatedCount === 0 && isEventLinkUnsetText(fullText),
+      isUnset: estimatedCount === 0 && chipsWithRemove.length === 0 && tokenKeys.size === 0,
     };
   }
 
@@ -3812,9 +3899,7 @@
     const wKey = foldEventLinkKey(wanted);
     if (!wKey) return false;
     const st = readEventLinkState(card);
-    if (st.tokenKeys.has(wKey)) return true;
-    if (!st.hasSummaryOverflow && foldEventLinkKey(st.fullText).includes(wKey)) return true;
-    return false;
+    return st.tokenKeys.has(wKey);
   }
 
   function isValidEventPopupBox(el, card = null) {
@@ -3956,8 +4041,13 @@
   function listPopupOptionRows(popup) {
     if (!popup) return [];
     const isGroupHeaderOrEmpty = (el) => {
+      if (el.getAttribute?.("role") === "separator") return true;
       const t = norm(el.textContent);
-      return !t || t === "시작 설정" || t === "이벤트" || /연결할 수 있는 이벤트가 없어요|시작 설정이 없어요/.test(t) || /^(취소|닫기|확인|적용)$/.test(t);
+      return !t ||
+        t === "시작 설정" ||
+        t === "이벤트" ||
+        /연결할\s*수\s*있는\s*이벤트가\s*없어요|시작\s*설정이\s*없어요|모두\s*연결했어요/.test(t) ||
+        /^(취소|닫기|확인|적용)$/.test(t);
     };
     const rows = all("[role='option'],[role='menuitem'],[role='menuitemradio'],[role='menuitemcheckbox'],[cmdk-item],[data-radix-collection-item],[data-slot*='item'],button,li,label", popup)
       .filter(visible)
@@ -4022,8 +4112,12 @@
     const startSectionHdr = deepestExactNodesIn(popup, "시작 설정")[0] || null;
     const evSectionHdr = deepestExactNodesIn(popup, "이벤트")[0] || null;
     const isGroupHeaderOrEmpty = (el) => {
+      if (el.getAttribute?.("role") === "separator") return true;
       const t = norm(el.textContent);
-      return t === "시작 설정" || t === "이벤트" || /연결할 수 있는 이벤트가 없어요/.test(t) || /^(취소|닫기)$/.test(t);
+      return t === "시작 설정" ||
+        t === "이벤트" ||
+        /연결할\s*수\s*있는\s*이벤트가\s*없어요|시작\s*설정이\s*없어요|모두\s*연결했어요/.test(t) ||
+        /^(취소|닫기)$/.test(t);
     };
     const rawItems = all("[role='option'],[role='menuitem'],[role='menuitemradio'],[role='menuitemcheckbox'],[cmdk-item],[data-radix-collection-item],[data-slot*='item'],button,li,a,label", popup)
       .filter(visible)
@@ -4186,7 +4280,30 @@
     }
   }
 
-  async function setEventParentLinks(card, parentNames, itemLabel, { allEventFoldedKeys = null } = {}) {
+  async function unlinkOneEventChip(chip, card) {
+    const rmBtn = chip?.removeBtn;
+    if (!rmBtn || !rmBtn.isConnected) return true;
+    const beforeCount = readEventLinkState(card).chipsWithRemove.length;
+    if (rmBtn instanceof HTMLButtonElement) {
+      await directMainButtonClick(rmBtn);
+    }
+    let removed = await waitFor(() => {
+      if (!rmBtn.isConnected) return true;
+      const st = readEventLinkState(card);
+      return (!st.tokenKeys.has(chip.key) || st.chipsWithRemove.length < beforeCount) ? true : null;
+    }, 450, 40);
+    if (!removed && rmBtn.isConnected) {
+      await click(rmBtn, 120);
+      removed = await waitFor(() => {
+        if (!rmBtn.isConnected) return true;
+        const st = readEventLinkState(card);
+        return (!st.tokenKeys.has(chip.key) || st.chipsWithRemove.length < beforeCount) ? true : null;
+      }, 900, 50);
+    }
+    return Boolean(removed);
+  }
+
+  async function setEventParentLinks(card, parentNames, itemLabel, { allEventFoldedKeys = null, knownStartNames = [] } = {}) {
     const rawTargets = Array.isArray(parentNames)
       ? parentNames
       : (parentNames ? [parentNames] : []);
@@ -4210,10 +4327,20 @@
     const hasWildcardAllStarts = cleanTargets.some(isAllStartsShorthandText);
     const initialState = readEventLinkState(card);
 
-    // 0) 목표가 비어 있고 이미 아무 연결도 없으면 즉시 통과
-    if (!cleanTargets.length && initialState.isUnset) return;
+    // 0) 목표가 비어 있을 때: 카드의 연결 끊기(×) 칩을 직접 제거하면 드롭다운을 열 필요 없이 즉시 완료
+    if (!cleanTargets.length) {
+      if (initialState.isUnset) return;
+      for (let guard = 0; guard < 24; guard++) {
+        const curState = readEventLinkState(card);
+        const firstChip = curState.chipsWithRemove[0];
+        if (!firstChip) break;
+        const ok = await unlinkOneEventChip(firstChip, card);
+        if (!ok) break;
+      }
+      if (readEventLinkState(card).isUnset) return;
+    }
 
-    // 0-b) 카드 화면에 표시된 칩/텍스트만으로 이미 목표 목록과 정확히 일치하면 드롭다운을 열지 않고 즉시 통과
+    // 0-b) 카드 화면에 표시된 칩만으로 이미 목표 목록과 정확히 일치하면 드롭다운을 열지 않고 즉시 통과
     if (
       cleanTargets.length > 0 &&
       !hasWildcardAllStarts &&
@@ -4225,29 +4352,42 @@
       return;
     }
 
-    // 1) 카드 바깥에 삭제(×) 버튼이 달린 불필요 칩이 있으면 먼저 제거
+    // 1) 카드 바깥에 연결 끊기(×) 칩 중 목표 목록에 없는 항목부터 제거
     if (!hasWildcardAllStarts && initialState.chipsWithRemove.length > 0) {
-      for (let guard = 0; guard < 12; guard++) {
+      for (let guard = 0; guard < 24; guard++) {
         const curState = readEventLinkState(card);
         const unwantedChip = curState.chipsWithRemove.find((c) => !seenTargetKeys.has(c.key));
-        if (!unwantedChip || !unwantedChip.removeBtn?.isConnected) break;
-        if (unwantedChip.removeBtn instanceof HTMLButtonElement) {
-          const ok = await directMainButtonClick(unwantedChip.removeBtn);
-          if (!ok) await click(unwantedChip.removeBtn, 110);
-          else await sleep(110);
-        } else {
-          await click(unwantedChip.removeBtn, 110);
-        }
+        if (!unwantedChip) break;
+        const ok = await unlinkOneEventChip(unwantedChip, card);
+        if (!ok) break;
       }
-      if (!cleanTargets.length && readEventLinkState(card).isUnset) return;
+      const afterUnlink = readEventLinkState(card);
+      if (
+        cleanTargets.length > 0 &&
+        !afterUnlink.hasSummaryOverflow &&
+        afterUnlink.estimatedCount === cleanTargets.length &&
+        cleanTargets.every((t) => isParentEventLinked(card, t)) &&
+        afterUnlink.chipsWithRemove.every((c) => seenTargetKeys.has(c.key))
+      ) {
+        return;
+      }
     }
 
-    // 2) 드롭다운 팝오버 열기 (`시작 설정` + `이벤트` 목록)
     const snapshotFloating = () => new Set(all("div,ul,section,[role='menu'],[role='listbox']").filter(visible));
     let beforeFloating = snapshotFloating();
-    let popup = await openEventLinkPopupForCard(card, beforeFloating);
+    let popup = null;
+
+    const ensureOpenPopup = async () => {
+      const cur = findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating);
+      if (cur) return cur;
+      beforeFloating = snapshotFloating();
+      const reopened = await openEventLinkPopupForCard(card, beforeFloating);
+      if (!reopened) throw new Error(`${itemLabel}: ‘이벤트 연결’ 드롭다운 목록이 열리지 않았습니다.`);
+      return reopened;
+    };
 
     if (!cleanTargets.length) {
+      popup = await openEventLinkPopupForCard(card, beforeFloating);
       if (popup) {
         const noneOpt = findEventOptionInPopup(popup, "", { wantUnlink: true });
         if (noneOpt) {
@@ -4266,16 +4406,28 @@
       return;
     }
 
-    if (!popup) throw new Error(`${itemLabel}: ‘이벤트 연결’ 드롭다운 목록이 열리지 않았습니다.`);
-
-    // '전체 시작설정' 약어가 있으면 실제 팝업의 '시작 설정' 구역 항목들로 확장
+    // '전체 시작설정' 약어가 있으면 (파싱된 시작 설정 이름 ∪ 이미 연결된 비-이벤트 칩 ∪ 팝업 '시작 설정' 구역) 합집합으로 확장
+    // (크랙은 이미 연결된 시작 설정을 팝업 목록에서 제외하므로, 기존 칩까지 합쳐야 누락·역해제가 생기지 않음)
     let resolvedTargets = cleanTargets;
     if (hasWildcardAllStarts) {
-      const startOptions = listStartOptionNamesInPopup(popup);
+      popup = await ensureOpenPopup();
+      const popupStartOptions = listStartOptionNamesInPopup(popup);
+      const existingStartChips = readEventLinkState(card).chipsWithRemove
+        .filter((c) => c.key && (!allEventFoldedKeys || !allEventFoldedKeys.has(c.key)))
+        .map((c) => c.text);
+      const allStartPool = [];
+      const seenStartKeys = new Set();
+      for (const nm of [...(knownStartNames || []), ...existingStartChips, ...popupStartOptions]) {
+        const cleanNm = norm(nm);
+        const k = foldEventLinkKey(cleanNm);
+        if (!cleanNm || !k || seenStartKeys.has(k)) continue;
+        seenStartKeys.add(k);
+        allStartPool.push(cleanNm);
+      }
       const merged = [];
       const mergedKeys = new Set();
       for (const t of cleanTargets) {
-        const list = isAllStartsShorthandText(t) ? startOptions : [t];
+        const list = isAllStartsShorthandText(t) ? allStartPool : [t];
         for (const sub of list) {
           const k = foldEventLinkKey(sub);
           if (k && !mergedKeys.has(k)) {
@@ -4285,41 +4437,52 @@
         }
       }
       resolvedTargets = merged;
+      const desiredWildcardKeys = new Set(resolvedTargets.map(foldEventLinkKey));
+      if (readEventLinkState(card).chipsWithRemove.some((c) => !desiredWildcardKeys.has(c.key))) {
+        await closeEventLinkPopupIfOpen(card, beforeFloating);
+        for (let guard = 0; guard < 24; guard++) {
+          const curState = readEventLinkState(card);
+          const unwantedChip = curState.chipsWithRemove.find((c) => !desiredWildcardKeys.has(c.key));
+          if (!unwantedChip) break;
+          const ok = await unlinkOneEventChip(unwantedChip, card);
+          if (!ok) break;
+        }
+      }
     }
     const desiredKeys = new Set(resolvedTargets.map(foldEventLinkKey));
 
-    const ensureOpenPopup = async () => {
-      const cur = findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating);
-      if (cur) return cur;
-      beforeFloating = snapshotFloating();
-      const reopened = await openEventLinkPopupForCard(card, beforeFloating);
-      if (!reopened) throw new Error(`${itemLabel}: ‘이벤트 연결’ 드롭다운을 다시 열지 못했습니다.`);
-      return reopened;
-    };
+    const findPopupSearchInput = (popEl) =>
+      all("input:not([type='hidden']):not([type='file']):not([type='checkbox']):not([type='radio'])", popEl).find(visible) || null;
 
-    // 2-b) 팝업 내부에서 체크되어 있으나 목표 목록에 없는 기존 항목이 있으면 해제
-    const searchInputInitial = all("input:not([type='hidden']):not([type='file'])", popup).find(visible);
-    if (searchInputInitial && readValue(searchInputInitial)) {
-      nativeSetValue(searchInputInitial, "");
-      await sleep(80);
-    }
-    for (const row of listPopupOptionRows(popup)) {
-      const rowKey = foldEventLinkKey(row.textContent);
-      if (!rowKey || desiredKeys.has(rowKey)) continue;
-      if (isEventPopupOptionChecked(row, popup)) {
-        await scrollOptionIntoPopupView(popup, row);
-        await clickPopupElementAtPoint(row, 140);
-        popup = findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating) || popup;
+    // 2-b) 만약 체크박스형 팝업 UI에서 목표 목록에 없는 체크 항목이 남아 있으면 해제
+    if (popup && findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating)) {
+      const searchInputInitial = findPopupSearchInput(popup);
+      if (searchInputInitial && readValue(searchInputInitial)) {
+        nativeSetValue(searchInputInitial, "");
+        await sleep(80);
+      }
+      for (const row of listPopupOptionRows(popup)) {
+        const rowKey = foldEventLinkKey(row.textContent);
+        if (!rowKey || desiredKeys.has(rowKey)) continue;
+        if (isEventPopupOptionChecked(row, popup)) {
+          await scrollOptionIntoPopupView(popup, row);
+          await clickPopupElementAtPoint(row, 140);
+          popup = findOpenEventLinkPopup(eventLinkTrigger(card) || trigger, card, beforeFloating) || popup;
+        }
       }
     }
 
-    // 3) 목표 항목들을 순서대로 선택 (이미 선택된 항목은 재클릭으로 해제되지 않게 건너뜀)
+    // 3) 목표 항목들을 순서대로 선택
+    //    주의: 크랙의 Radix DropdownMenu는 이미 연결된 항목을 드롭다운 목록에서 아예 제외하며,
+    //    항목 1개를 클릭할 때마다 칩이 추가되고 팝업이 즉시 닫히므로 루프 맨 앞에서 이미 연결 여부를 먼저 확인해야 합니다.
     for (const wanted of resolvedTargets) {
+      if (isParentEventLinked(card, wanted)) continue;
+
       const wKey = foldEventLinkKey(wanted);
       const preferStartSection = !allEventFoldedKeys || !allEventFoldedKeys.has(wKey);
 
       popup = await ensureOpenPopup();
-      const searchInput = all("input:not([type='hidden']):not([type='file'])", popup).find(visible);
+      const searchInput = findPopupSearchInput(popup);
       if (searchInput) {
         nativeSetValue(searchInput, wanted);
         await sleep(110);
@@ -4335,6 +4498,7 @@
         70
       );
       if (!opt) {
+        if (isParentEventLinked(card, wanted)) continue;
         const sample = norm(popup.textContent).slice(0, 160);
         await closeEventLinkPopupIfOpen(card, beforeFloating);
         throw new Error(`${itemLabel}: 이벤트 연결 목록에서 ‘${wanted}’을(를) 찾지 못했습니다. (감지된 목록: ${sample || "비어 있음"})`);
@@ -4346,7 +4510,7 @@
 
       const beforeLinkState = readEventLinkState(card);
       await scrollOptionIntoPopupView(popup, opt);
-      await clickPopupElementAtPoint(opt, 150);
+      await clickPopupElementAtPoint(opt, 140);
 
       const openDlg = visibleDialogs().find((d) => !card.contains(d) && !d.contains(card));
       if (openDlg && openDlg.contains(opt)) {
@@ -4372,7 +4536,9 @@
       if (!linked) {
         popup = await ensureOpenPopup();
         const opt2 = findEventOptionInPopup(popup, wanted, { preferStartSection });
-        if (opt2 && !isEventPopupOptionChecked(opt2, popup)) {
+        if (!opt2 && isParentEventLinked(card, wanted)) {
+          linked = true;
+        } else if (opt2 && !isEventPopupOptionChecked(opt2, popup)) {
           await scrollOptionIntoPopupView(popup, opt2);
           try { opt2.focus?.({ preventScroll: true }); } catch (_) {}
           dispatchKeyDown(opt2, "Enter");
@@ -4386,7 +4552,9 @@
       if (!linked) {
         popup = await ensureOpenPopup();
         const opt3 = findEventOptionInPopup(popup, wanted, { preferStartSection });
-        if (opt3 && !isEventPopupOptionChecked(opt3, popup)) {
+        if (!opt3 && isParentEventLinked(card, wanted)) {
+          linked = true;
+        } else if (opt3 && !isEventPopupOptionChecked(opt3, popup)) {
           await scrollOptionIntoPopupView(popup, opt3);
           nativeTabClick(opt3);
           linked = await waitFor(didSelectReflect, 1200, 60);
@@ -5019,7 +5187,7 @@
       await click(thumbBtn, 180);
       const pop = await waitFor(() => findOpenThumbnailPopover(card, beforeFloating), 2200, 60);
       const uploadBtn = pop
-        ? (findButtonText("이미지 올리기", pop) || findButtonText("이미지 변경", pop) || findButtonText("변경", pop) || findButtonText("업로드", pop) || all("button", pop).filter(visible)[0])
+        ? (findButtonText("이미지 올리기", pop) || findButtonText("이미지 바꾸기", pop) || findButtonText("이미지 변경", pop) || findButtonText("변경", pop) || findButtonText("업로드", pop) || all("button", pop).filter(visible)[0])
         : thumbBtn;
 
       const fileInput = await captureFileInputFromTrigger(uploadBtn, pop || card, "thumbnail");
@@ -5267,8 +5435,8 @@
       visible(el) && /^미디어\s*설명\s*프롬프트\s*\*$/.test(norm(el.textContent))
     );
     const expectedKindRe = kind === "audio"
-      ? /(?:사운드|오디오|음원)\s*·\s*\d+:\d{2}/
-      : /(?:영상|비디오)\s*·\s*\d+:\d{2}/;
+      ? /(?:사운드|오디오|음원)(?:\s*·)?\s*\d+:\d{2}/
+      : /(?:영상|비디오)(?:\s*·)?\s*\d+:\d{2}/;
     const initialCardTextNfc = norm(card.textContent).normalize("NFC");
     const targetNameNfc = norm(mediaMeta.name).normalize("NFC");
     const initialHadSameKindMeta = expectedKindRe.test(initialCardTextNfc);
@@ -5288,7 +5456,7 @@
         if (!hasUploadingWord) {
           const hasFileChip = Boolean(targetNameNfc && cardText.includes(targetNameNfc));
           const hasKindMetaNow = expectedKindRe.test(cardText);
-          const hasDurationMeta = hasKindMetaNow || /(?:영상|사운드|비디오|오디오)\s*·\s*\d+:\d{2}/.test(cardText);
+          const hasDurationMeta = hasKindMetaNow || /(?:영상|사운드|비디오|오디오)(?:\s*·)?\s*\d+:\d{2}/.test(cardText);
           const nowRequiredPrompt = all("label,span,div,p", curCard).some((el) =>
             visible(el) && /^미디어\s*설명\s*프롬프트\s*\*$/.test(norm(el.textContent))
           );
@@ -5615,7 +5783,7 @@
     return entries.length;
   }
 
-  async function fillEvents(items, ui, payload = {}) {
+  async function fillEvents(items, ui, payload = {}, knownStartNames = []) {
     await openTopTab("이벤트 설정", () => Boolean(
       findEventAddButton() ||
       eventExpandedCardRoots().length ||
@@ -5694,7 +5862,6 @@
         await setExact(nameField, item.name, `${itemLabel} 이벤트 이름`);
       }
       await setEventSwitch(card, "가려진 이벤트", Boolean(item.hidden), itemLabel);
-      await setEventSwitch(card, "이벤트 재진입 가능", Boolean(item.reenter), itemLabel);
 
       // 1) 이벤트 썸네일 업로드 (동일 이벤트 카드에 이미 썸네일이 올라가 있으면 보존)
       const thumbFile = matchEventAssetFile(mediaCatalog.thumbnails, i + 1, item.name, items);
@@ -5729,10 +5896,13 @@
           laterParents.push(p);
         }
       }
-      await setEventParentLinks(card, readyParents, itemLabel, { allEventFoldedKeys });
+      await setEventParentLinks(card, readyParents, itemLabel, { allEventFoldedKeys, knownStartNames });
       if (laterParents.length) {
         deferredLinks.push({ index: i, name: item.name, parents: desiredParents });
       }
+      // 크랙은 이벤트 연결이 1개 이상 걸리면 ‘이벤트 재진입 가능’ 스위치를 자동으로 OFF+disabled로 잠그고,
+      // 연결을 모두 끊으면 다시 활성화하므로 연결 반영 직후에 재진입 스위치를 맞춥니다.
+      await setEventSwitch(card, "이벤트 재진입 가능", Boolean(item.reenter), itemLabel, { skipIfDisabled: true });
 
       let hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
       if (readValue(hintField) !== item.hint) {
@@ -5749,10 +5919,10 @@
       )[0] || "";
       const cardTextNfc = norm(card.textContent).normalize("NFC");
       const hasExistingAudio = hasEventMediaActionButton(card, "audio") ||
-        /(?:사운드|오디오|음원)\s*·\s*\d+:\d{2}/.test(cardTextNfc) ||
+        /(?:사운드|오디오|음원)(?:\s*·)?\s*\d+:\d{2}/.test(cardTextNfc) ||
         all("audio", card).length > 0;
       const hasExistingVideo = hasEventMediaActionButton(card, "video") ||
-        /(?:영상|비디오)\s*·\s*\d+:\d{2}/.test(cardTextNfc) ||
+        /(?:영상|비디오)(?:\s*·)?\s*\d+:\d{2}/.test(cardTextNfc) ||
         all("video", card).length > 0;
 
       const visualFile = matchEventAssetFile(visualMediaPool, i + 1, item.name, items);
@@ -5857,7 +6027,7 @@
       const itemLabel = `이벤트 ${def.index + 1}(${def.name}) 후행 연결`;
       currentStage = itemLabel;
       const card = await ensureEventEntryExpanded(def.index);
-      await setEventParentLinks(card, def.parents, itemLabel, { allEventFoldedKeys });
+      await setEventParentLinks(card, def.parents, itemLabel, { allEventFoldedKeys, knownStartNames });
       await collapseEventEntry(def.index);
     }
     if (deferredLinks.length) {
@@ -6098,7 +6268,14 @@
       let startNames = [];
       if (parsed.start !== null) startNames = await fillStart(parsed.start, ui);
       else if (parsed.guide !== null || parsed.recs !== null) await fillStartExtras(parsed.guide, parsed.recs, ui);
-      if (parsed.event !== null) await fillEvents(parsed.event, ui, payload);
+      const knownStartNames = startNames.length
+        ? startNames
+        : [
+            ...(parsed.start || []).map((s) => s.name),
+            ...(parsed.guide || []).map((g) => g.name),
+            ...(parsed.recs || []).map((r) => r.name),
+          ].filter(Boolean);
+      if (parsed.event !== null) await fillEvents(parsed.event, ui, payload, [...new Set(knownStartNames)]);
       if (parsed.media !== null) await fillMedia(parsed.media, startNames, payload.image, ui);
       if (parsed.keyword !== null) await fillKeyword(parsed.keyword, startNames, ui);
       if (parsed.shortcut !== null) await fillShortcuts(parsed.shortcut, ui);
@@ -6151,23 +6328,26 @@
 
   if (globalThis.chrome?.runtime?.onMessage) {
     chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+      if (window.__CRACK_TXT_AUTOFILL_LOADED_TAG__ !== LOAD_TAG) return;
+      if (message?.expectedVersion && message.expectedVersion !== EXT_VER) return;
       if (message?.type === "CRACK_TXT_AUTOFILL_RUN_V51") {
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, version: EXT_VER });
         run(message.payload);
         return true;
       }
       if (message?.type === "CRACK_TXT_CONFIRM_PATCH_V1") {
-        sendResponse({ ok: true });
+        sendResponse({ ok: true, version: EXT_VER });
         runConfirmPatchOnly(message.payload);
         return true;
       }
     });
   }
 
-  globalThis.__CRACK_TXT_AUTOFILL_API__ = { run, runConfirmPatchOnly };
+  globalThis.__CRACK_TXT_AUTOFILL_API__ = { version: EXT_VER, run, runConfirmPatchOnly };
   globalThis.__CRACK_TXT_AUTOFILL_V51_TEST__ = {
+    version: EXT_VER,
     run,
     runConfirmPatchOnly,
-    helpers: { recommendationFields, recommendationAddButton, ensureAdvancedOpen, fillRecommendations, fillStartExtras, readTotalCount, startPageVerticalBounds, exactNativeStartPillButtons, exactStartPillRows, startRowButtons, startPills, startPillLabel, startPillPanelMatches, activeStartPillIndex, openStartPill, ensureThreeStartTabs, currentStartFields, shortcutCardRoots, shortcutCount, shortcutDeleteButtonFromCard, clearExistingShortcuts, cardRootsByLabels, promptTemplateControl, interactiveOptionForText, selectCustomPromptTemplate, storyMainField, fillStoryMain, fillStart, findTopSaveButton, applyConfirmWithPatchNote, resolvePatchContext },
+    helpers: { recommendationFields, recommendationAddButton, ensureAdvancedOpen, fillRecommendations, fillStartExtras, readTotalCount, startPageVerticalBounds, exactNativeStartPillButtons, exactStartPillRows, startRowButtons, startPills, startPillLabel, startPillPanelMatches, activeStartPillIndex, openStartPill, ensureThreeStartTabs, currentStartFields, shortcutCardRoots, shortcutCount, shortcutDeleteButtonFromCard, clearExistingShortcuts, cardRootsByLabels, promptTemplateControl, interactiveOptionForText, selectCustomPromptTemplate, storyMainField, fillStoryMain, fillStart, findTopSaveButton, applyConfirmWithPatchNote, resolvePatchContext, eventLinkTrigger, readEventLinkState, isParentEventLinked, setEventParentLinks, setEventSwitch },
   };
 })();

@@ -928,7 +928,8 @@
             if (knownStartFolded.size > 0 && !knownStartFolded.has(pKey)) {
               fail("event", `${label}: 이벤트 연결 대상 ‘${p}’을(를) 시작 설정이나 이벤트 목록에서 찾지 못했습니다.`);
             }
-            startRootCounts.set(p, (startRootCounts.get(p) || 0) + 1);
+            const prevStart = startRootCounts.get(pKey);
+            startRootCounts.set(pKey, { name: prevStart?.name || p, count: (prevStart?.count || 0) + 1 });
           }
         }
         if (!hasEventParent) rootCount += 1;
@@ -937,7 +938,7 @@
       if (rootCount > 20) {
         fail("event", `선행 이벤트 없이 시작 설정에서 바로 열리는 루트 이벤트는 최대 20개까지 가능한데 현재 ${rootCount}개입니다.`);
       } else {
-        for (const [startName, cnt] of startRootCounts.entries()) {
+        for (const { name: startName, count: cnt } of startRootCounts.values()) {
           if (cnt > 20) {
             fail("event", `시작 설정 ‘${startName}’에 직접 연결된 루트 이벤트가 최대 20개를 넘습니다 (${cnt}개).`);
           }

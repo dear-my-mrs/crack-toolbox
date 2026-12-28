@@ -337,6 +337,8 @@
     .seg { display: flex; gap: 0; padding: 2px; margin: 2px 14px 6px; background: var(--seg-bg); border-radius: 7px; }
     .seg button { flex: 1; border: 0; background: transparent; color: var(--text); border-radius: 5px; padding: 3px 10px; min-height: 22px; font-size: 11.5px; font-weight: 500; cursor: pointer; }
     .seg button.on { background: var(--seg-on); box-shadow: 0 1px 2px rgba(0,0,0,.14), 0 0 0 .5px rgba(0,0,0,.05); font-weight: 600; }
+    .upbar { margin: 4px 14px 6px; padding: 6px 10px; border-radius: 9px; background: var(--accent-soft); display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; font-weight: 600; color: var(--accent); }
+    .upbar button { border: 0; border-radius: 6px; padding: 3px 8px; font-size: 11px; font-weight: 700; cursor: pointer; background: var(--accent); color: #fff; flex: 0 0 auto; }
   `;
 
   function paint(html, topPx = 68) {
@@ -447,6 +449,25 @@
     return { ok: true, fileName: read.name };
   }
 
+  let cachedUpdateInfo = null;
+  let cachedUpdateAt = 0;
+  async function getToolboxUpdateInfo(force = false) {
+    if (!force && cachedUpdateInfo && Date.now() - cachedUpdateAt < 60000) return cachedUpdateInfo;
+    const info = await sendBg({ type: 'TOOLBOX_UPDATE_STATUS', force });
+    if (info && typeof info === 'object') {
+      cachedUpdateInfo = info;
+      cachedUpdateAt = Date.now();
+    }
+    return cachedUpdateInfo;
+  }
+  function updateBannerHtml(info) {
+    if (!info?.available || !info.latest) return '';
+    return `<div class="upbar"><span>툴박스 새 버전 v${esc(info.latest)}</span><button type="button" data-tb-open-update="1">업데이트</button></div>`;
+  }
+  function bindUpdateBanner(r) {
+    r?.querySelector('[data-tb-open-update]')?.addEventListener('click', () => sendBg({ type: 'TOOLBOX_OPEN_UPDATE' }));
+  }
+
   async function runAutofillWithDearest({ name, isAdult, entry, kinds, autoConfirmPatch = true }) {
     const read = await sendBg({ type: 'DEAREST_READ_FILES', name, isAdult, entry, kinds });
     if (!read.ok) return read;
@@ -454,10 +475,14 @@
     if (!fillKeys.length && !read.files?.patchnote) {
       return { ok: false, error: '선택한 항목에 해당하는 파일이 최신 폴더에 없어요.' };
     }
+    const extVer = (() => { try { return chrome?.runtime?.getManifest?.()?.version || ''; } catch (_) { return ''; } })();
     let api = window.__CRACK_TXT_AUTOFILL_API__;
-    if (!api) {
+    if (!api || (extVer && api.version !== extVer)) {
       await sendBg({ type: 'CRACK_TXT_ENSURE_SCRIPTS' });
-      api = await waitFor(() => window.__CRACK_TXT_AUTOFILL_API__, 6000, 100);
+      api = await waitFor(() => {
+        const cur = window.__CRACK_TXT_AUTOFILL_API__;
+        return cur && (!extVer || !cur.version || cur.version === extVer) ? cur : null;
+      }, 6000, 100);
     }
     if (!api) return { ok: false, error: 'TXT 자동 입력 스크립트가 아직 준비되지 않았어요. 잠시 후 다시 시도해 주세요.' };
     if (!fillKeys.length && read.files.patchnote) {
@@ -667,8 +692,10 @@
 
   // ---------- /my(내 작품) 패널 ----------
   async function renderMyIdle() {
+    const upInfo = await getToolboxUpdateInfo(false);
     if (collapsed) {
-      const r = paint('<button class="pill" id="open">폴더 자동 입력</button>', 68);
+      const upTag = upInfo?.available ? ` · 업데이트 v${esc(upInfo.latest)}` : '';
+      const r = paint(`<button class="pill" id="open">폴더 자동 입력${upTag}</button>`, 68);
       r.getElementById('open').onclick = () => { collapsed = false; tick(); };
       return;
     }
@@ -733,6 +760,7 @@
           <button class="icon" id="folder" title="폴더 변경">⋯</button>
           <button class="icon" id="close" title="접기">×</button>
         </div>
+        ${updateBannerHtml(upInfo)}
         <div class="seg">
           <button type="button" data-mode="prompt" class="${!isCommentMode ? 'on' : ''}">프롬프트 입력</button>
           <button type="button" data-mode="comment" class="${isCommentMode ? 'on' : ''}">댓글세트 변경</button>
@@ -812,9 +840,10 @@
         tick();
       };
     });
+    bindUpdateBanner(r);
     r.getElementById('close').onclick = () => { collapsed = true; tick(); };
     r.getElementById('folder').onclick = () => sendBg({ type: 'DEAREST_OPEN_PICKER', autoClose: true });
-    r.getElementById('rescan').onclick = async () => { await sendBg({ type: 'DEAREST_SCAN', force: true }); await fetchAllMyStories(true); tick(); };
+    r.getElementById('rescan').onclick = async () => { await getToolboxUpdateInfo(true); await sendBg({ type: 'DEAREST_SCAN', force: true }); await fetchAllMyStories(true); tick(); };
     r.getElementById('selNewest')?.addEventListener('click', () => {
       mySelected = new Set(matchedRows.filter((x) => (x.entry.latestDir || '').startsWith(newestDate)).map((x) => x.storyId));
       tick();
@@ -885,9 +914,11 @@
       return;
     }
 
+    const upInfo = await getToolboxUpdateInfo(false);
     const entry = matchedRes.entry || null;
     if (collapsed) {
-      const label = entry ? `${entry.latestDir} · 자동 입력` : '폴더 자동 입력';
+      const baseLabel = entry ? `${entry.latestDir} · 자동 입력` : '폴더 자동 입력';
+      const label = upInfo?.available ? `${baseLabel} (새 버전 v${upInfo.latest})` : baseLabel;
       const r = paint(`<button class="pill" id="open">${esc(label)}</button>`, 108);
       r.getElementById('open').onclick = () => { collapsed = false; tick(); };
       // "수정 화면 열면 바로 자동 시작"이 켜져 있으면 첫 진입 시 즉시 자동 입력!
@@ -908,6 +939,7 @@
           <button class="icon" id="rescan" title="최신 폴더 다시 찾기">↻</button>
           <button class="icon" id="close" title="접기">✕</button>
         </div>
+        ${updateBannerHtml(upInfo)}
         <div class="sub">${meta?.name ? `${meta.isAdult ? '[US] ' : '[S] '}${esc(meta.name)}` : '작품 정보 읽는 중…'}</div>
         ${entry ? `
           <div class="sec">
@@ -934,8 +966,9 @@
         `}
       </div>`, 108);
 
+    bindUpdateBanner(r);
     r.getElementById('close').onclick = () => { collapsed = true; tick(); };
-    r.getElementById('rescan').onclick = async () => { await sendBg({ type: 'DEAREST_SCAN', force: true }); tick(); };
+    r.getElementById('rescan').onclick = async () => { await getToolboxUpdateInfo(true); await sendBg({ type: 'DEAREST_SCAN', force: true }); tick(); };
     r.getElementById('folder')?.addEventListener('click', () => sendBg({ type: 'DEAREST_OPEN_PICKER', autoClose: true }));
     r.querySelectorAll('[data-kind]').forEach((el) => {
       el.onchange = async () => {
@@ -984,9 +1017,11 @@
       r2.getElementById('close').onclick = () => { collapsed = true; tick(); };
       r2.getElementById('back').onclick = () => { collapsed = true; tick(); };
     } else {
+      const upOnErr = await getToolboxUpdateInfo(true);
       const r2 = paint(`
         <div class="card">
           <div class="hd"><b>자동 입력 멈춤</b><button class="icon" id="close">✕</button></div>
+          ${updateBannerHtml(upOnErr)}
           <div class="foot" style="border-top:0">
             <p class="msg bad">${esc(res?.error || '자동 입력을 완료하지 못했어요.')}</p>
             <div class="btns">
@@ -995,6 +1030,7 @@
             </div>
           </div>
         </div>`, 108);
+      bindUpdateBanner(r2);
       r2.getElementById('perm')?.addEventListener('click', () => sendBg({ type: 'DEAREST_OPEN_PICKER', autoClose: true }));
       r2.getElementById('close').onclick = () => { collapsed = true; tick(); };
       r2.getElementById('retry').onclick = () => tick();
@@ -1067,8 +1103,9 @@
         </div>
       </div>`, 68);
 
+    bindUpdateBanner(r);
     r.getElementById('close').onclick = () => { collapsed = true; tick(); };
-    r.getElementById('rescan').onclick = async () => { await sendBg({ type: 'DEAREST_SCAN', force: true }); tick(); };
+    r.getElementById('rescan').onclick = async () => { await getToolboxUpdateInfo(true); await sendBg({ type: 'DEAREST_SCAN', force: true }); tick(); };
     r.getElementById('openSet').onclick = async () => {
       const msg = r.getElementById('detailMsg');
       msg.className = 'msg';

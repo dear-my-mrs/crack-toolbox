@@ -224,13 +224,15 @@ $("imageFile").addEventListener("change", async (event) => {
 
 // --------------------------------------------------------------- 실행
 async function sendToPage(tabId, payload) {
+  const ver = chrome.runtime.getManifest().version;
+  const msg = { ...payload, expectedVersion: ver };
   try {
-    const response = await chrome.tabs.sendMessage(tabId, payload);
-    if (response) return response;
+    const response = await chrome.tabs.sendMessage(tabId, msg);
+    if (response && (!response.version || response.version === ver)) return response;
   } catch (_) {}
   await chrome.scripting.executeScript({ target: { tabId }, world: "MAIN", files: ["autofill/page-bridge.js"] }).catch(() => {});
   await chrome.scripting.executeScript({ target: { tabId }, files: ["autofill/parser.js", "autofill/content.js"] });
-  return await chrome.tabs.sendMessage(tabId, payload);
+  return await chrome.tabs.sendMessage(tabId, msg);
 }
 
 runButton.addEventListener("click", async () => {
