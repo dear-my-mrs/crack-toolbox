@@ -466,10 +466,40 @@
     return /^(?:on|true|yes|y|1|예|켜짐|켬|사용|활성|o)$/i.test(v);
   }
 
+  function isEventParentUnsetToken(raw) {
+    const v = tightName(String(raw ?? ""));
+    return !v || /^(?:없음|연결\s*안\s*함|선택\s*안\s*함|미연결|루트|none|null|-|x)$/i.test(v);
+  }
+
+  function isAllStartsShorthand(raw) {
+    const v = tightName(String(raw ?? "")).replace(/\s+/g, "");
+    return /^(?:전체시작설정|모든시작설정|시작설정전체|전시작설정|allstarts?)$/i.test(v);
+  }
+
+  function foldEventLinkKey(raw) {
+    return tightName(String(raw ?? "").replace(/^\d{1,3}[.)]\s*/, ""))
+      .replace(/\s+/g, "")
+      .toLowerCase();
+  }
+
+  function parseEventParents(raw) {
+    const text = String(raw ?? "").trim();
+    if (!text) return [];
+    const seen = new Set();
+    const out = [];
+    for (const piece of text.split(/[\n,、|]+/)) {
+      const cleaned = tightName(piece.replace(/^\d{1,3}[.)]\s*/, ""));
+      if (isEventParentUnsetToken(cleaned)) continue;
+      const key = foldEventLinkKey(cleaned);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(cleaned);
+    }
+    return out;
+  }
+
   function parseEventParent(raw) {
-    const v = tightName(String(raw ?? "").replace(/^\d{1,3}[.)]\s*/, ""));
-    if (!v || /^(?:없음|연결\s*안\s*함|선택\s*안\s*함|미연결|루트|none|null|-|x)$/i.test(v)) return "";
-    return v;
+    return parseEventParents(raw)[0] || "";
   }
 
   function splitEventBlocks(source) {
@@ -513,6 +543,7 @@
         hidden: false,
         reenter: false,
         parent: "",
+        parents: [],
         condition: "",
         hint: "",
         scene: "",
@@ -540,7 +571,18 @@
         if (activeKey === "name") fields.name = tightName(val.replace(/^\d{1,3}[.)]\s*/, ""));
         else if (activeKey === "hidden") fields.hidden = parseEventBool(val);
         else if (activeKey === "reenter") fields.reenter = parseEventBool(val);
-        else if (activeKey === "parent") fields.parent = parseEventParent(val);
+        else if (activeKey === "parent") {
+          const parsedParents = parseEventParents(val);
+          const existingKeys = new Set(fields.parents.map(foldEventLinkKey));
+          for (const p of parsedParents) {
+            const k = foldEventLinkKey(p);
+            if (!existingKeys.has(k)) {
+              existingKeys.add(k);
+              fields.parents.push(p);
+            }
+          }
+          fields.parent = fields.parents[0] || "";
+        }
         else fields[activeKey] = val;
         activeKey = null;
         buffer = [];
@@ -826,16 +868,27 @@
     });
     if (parsed.event?.length) {
       const seenNames = new Map();
-      let rootCount = 0;
+      const seenFolded = new Map();
+      const knownStartFolded = new Set(
+        [
+          ...(parsed.start || []).map((s) => s.name),
+          ...(parsed.guide || []).map((g) => g.name),
+          ...(parsed.recs || []).map((r) => r.name),
+        ]
+          .map(foldEventLinkKey)
+          .filter(Boolean)
+      );
       parsed.event.forEach((item, index) => {
         const label = `이벤트 ${index + 1}(${item.name || "이름 없음"})`;
         if (!item.name) fail("event", `${label}: 이벤트 이름이 비어 있습니다.`);
         else if (item.name.length > 20) fail("event", `${label}: 이벤트 이름이 20자를 넘습니다. (${item.name.length}자)`);
         if (item.name) {
           if (seenNames.has(item.name)) fail("event", `${label}: 이벤트 이름이 ${seenNames.get(item.name)}번과 중복됩니다.`);
-          else seenNames.set(item.name, index + 1);
+          else {
+            seenNames.set(item.name, index + 1);
+            seenFolded.set(foldEventLinkKey(item.name), item.name);
+          }
         }
-        if (!item.parent) rootCount += 1;
         if (!item.condition) fail("event", `${label}: 발생 조건이 비어 있습니다.`);
         else if (item.condition.length > 200) fail("event", `${label}: 발생 조건이 200자를 넘습니다. (${item.condition.length}자)`);
         if (!item.hint) fail("event", `${label}: 힌트가 비어 있습니다.`);
@@ -846,15 +899,55 @@
         if (!item.prompt) fail("event", `${label}: 이벤트 프롬프트가 비어 있습니다.`);
         else if (item.prompt.length > 500) fail("event", `${label}: 이벤트 프롬프트가 500자를 넘습니다. (${item.prompt.length}자)`);
       });
-      if (rootCount > 20) {
-        fail("event", `이전 이벤트가 연결되지 않은(루트) 이벤트는 최대 20개까지 가능한데 현재 ${rootCount}개입니다.`);
-      }
+
+      let rootCount = 0;
+      const unlinkedNames = [];
+      const startRootCounts = new Map();
       parsed.event.forEach((item, index) => {
-        if (!item.parent) return;
         const label = `이벤트 ${index + 1}(${item.name})`;
-        if (item.parent === item.name) fail("event", `${label}: 자기 자신을 이벤트 연결 대상으로 지정할 수 없습니다.`);
-        else if (!seenNames.has(item.parent)) fail("event", `${label}: 이벤트 연결 대상 ‘${item.parent}’을(를) 목록에서 찾지 못했습니다.`);
+        const parents = Array.isArray(item.parents) && item.parents.length
+          ? item.parents
+          : (item.parent ? [item.parent] : []);
+        if (!parents.length) {
+          unlinkedNames.push(item.name || `${index + 1}번`);
+          rootCount += 1;
+          return;
+        }
+        const selfKey = foldEventLinkKey(item.name);
+        let hasEventParent = false;
+        for (const p of parents) {
+          const pKey = foldEventLinkKey(p);
+          if (pKey && pKey === selfKey) {
+            fail("event", `${label}: 자기 자신을 이벤트 연결 대상으로 지정할 수 없습니다.`);
+            continue;
+          }
+          if (isAllStartsShorthand(p)) continue;
+          if (seenFolded.has(pKey)) {
+            hasEventParent = true;
+          } else {
+            if (knownStartFolded.size > 0 && !knownStartFolded.has(pKey)) {
+              fail("event", `${label}: 이벤트 연결 대상 ‘${p}’을(를) 시작 설정이나 이벤트 목록에서 찾지 못했습니다.`);
+            }
+            startRootCounts.set(p, (startRootCounts.get(p) || 0) + 1);
+          }
+        }
+        if (!hasEventParent) rootCount += 1;
       });
+
+      if (rootCount > 20) {
+        fail("event", `선행 이벤트 없이 시작 설정에서 바로 열리는 루트 이벤트는 최대 20개까지 가능한데 현재 ${rootCount}개입니다.`);
+      } else {
+        for (const [startName, cnt] of startRootCounts.entries()) {
+          if (cnt > 20) {
+            fail("event", `시작 설정 ‘${startName}’에 직접 연결된 루트 이벤트가 최대 20개를 넘습니다 (${cnt}개).`);
+          }
+        }
+      }
+      if (unlinkedNames.length) {
+        warnings.push(
+          `이벤트 연결이 비어 있는 항목 ${unlinkedNames.length}개(${unlinkedNames.slice(0, 4).join(", ")}${unlinkedNames.length > 4 ? " 외" : ""}): 크랙에서는 시작 설정이나 선행 이벤트를 연결하지 않으면 실행되지 않습니다.`
+        );
+      }
     }
 
     return { parsed, selected, errors, warnings, reports, issues };
