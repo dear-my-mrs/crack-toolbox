@@ -4565,7 +4565,7 @@
     return all("button,[role='button']", card)
       .filter(visible)
       .filter((b) => !isChatPreviewElement(b))
-      .find((b) => /미디어\s*업로드/.test(norm(b.textContent))) || null;
+      .find((b) => /미디어\s*(?:업로드|추가)/.test(norm(b.textContent))) || null;
   }
 
   function findEventMediaUploadModal(excludeCard = null) {
@@ -4635,6 +4635,10 @@
     let sceneField = eventFieldForLabel(card, "연출", "textarea,[contenteditable='true']");
     const beforeScene = sceneField ? readValue(sceneField) : "";
     const beforeMdSet = new Set(beforeScene.match(/!\[[^\]]*\]\([^)]+\)/g) || []);
+    const beforeAudioVideoCount = all("video,audio", card).length;
+    const beforeHadRequiredPrompt = all("label,span,div,p", card).some((el) =>
+      visible(el) && /^미디어\s*설명\s*프롬프트\s*\*$/.test(norm(el.textContent))
+    );
 
     const uploadBtn = findEventSceneMediaUploadButton(card);
     if (!uploadBtn) throw new Error(`${itemLabel}: ‘연출 → 미디어 업로드’ 버튼을 찾지 못했습니다.`);
@@ -4735,13 +4739,17 @@
         const hasUploadingWord = textContaining("업로드 중", card).length > 0 || /\b업로드\s*중\b/.test(cardText);
         if (!hasUploadingWord) {
           const hasFileChip = cardText.includes(norm(mediaMeta.name));
-          const hasDurationMeta = /(?:영상|사운드|비디오|오디오)\s*·\s*\d+:\d{2}/.test(cardText);
-          const hasRequiredMediaPrompt = all("label,span,div,p", card).some((el) =>
+          const expectedKindRe = kind === "audio"
+            ? /(?:사운드|오디오|음원)\s*·\s*\d+:\d{2}/
+            : /(?:영상|비디오)\s*·\s*\d+:\d{2}/;
+          const hasDurationMeta = expectedKindRe.test(cardText) || /(?:영상|사운드|비디오|오디오)\s*·\s*\d+:\d{2}/.test(cardText);
+          const nowRequiredPrompt = all("label,span,div,p", card).some((el) =>
             visible(el) && /^미디어\s*설명\s*프롬프트\s*\*$/.test(norm(el.textContent))
           );
+          const newlyRequiredPrompt = !beforeHadRequiredPrompt && nowRequiredPrompt;
           const hasMediaAttachment = Boolean(insertedMarkdown) ||
-            (hasFileChip && (hasDurationMeta || hasRequiredMediaPrompt)) ||
-            all("video,audio", card).length > 0 ||
+            (hasFileChip && (hasDurationMeta || newlyRequiredPrompt)) ||
+            all("video,audio", card).length > beforeAudioVideoCount ||
             (hasFileChip && Date.now() - startedAt > 2200);
           if (hasMediaAttachment) {
             completed = true;
@@ -4778,16 +4786,26 @@
     return base ? `${base}\n\n${md}` : md;
   }
 
-  function formatEventMediaPrompt(rawPrompt, uploadRes, eventName) {
+  function formatEventMediaPrompt(rawPrompt, visualUploadRes, eventName, audioUploadRes = null) {
     const text = String(rawPrompt ?? "").trim();
     if (!text) return "";
+    const primaryRes = visualUploadRes || audioUploadRes;
+    if (!primaryRes) {
+      return /^(?:!\[|\[영상\]|\[사운드\])/.test(text) ? text : "";
+    }
+    if (visualUploadRes && (visualUploadRes.kind === "image" || visualUploadRes.kind === "webtoon")) {
+      const altMatch = String(visualUploadRes.insertedMarkdown || "").match(/^!\[([^\]]*)\]/);
+      const caption = (altMatch && altMatch[1].trim()) || eventName || "이벤트 삽화";
+      if (/^\[영상\]\s*:\s*/.test(text)) {
+        return text.replace(/^\[영상\]\s*:\s*/, `![${caption}]: `);
+      }
+      if (/^(?:!\[|\[사운드\])/.test(text)) return text;
+      return `![${caption}]: ${text}`;
+    }
     if (/^(?:!\[|\[영상\]|\[사운드\])/.test(text)) return text;
-    if (!uploadRes) return "";
-    if (uploadRes.kind === "video") return `[영상]: ${text}`;
-    if (uploadRes.kind === "audio") return `[사운드]: ${text}`;
-    const altMatch = String(uploadRes.insertedMarkdown || "").match(/^!\[([^\]]*)\]/);
-    const caption = (altMatch && altMatch[1].trim()) || eventName || "이벤트 삽화";
-    return `![${caption}]: ${text}`;
+    if (primaryRes.kind === "video") return `[영상]: ${text}`;
+    if (primaryRes.kind === "audio") return `[사운드]: ${text}`;
+    return text;
   }
 
   async function fillEvents(items, ui, payload = {}) {
@@ -4800,11 +4818,14 @@
     await ensureEventMasterSwitchOn(ui);
 
     const mediaCatalog = await fetchEventMediaCatalog(payload, ui);
+    const visualMediaPool = (mediaCatalog.media || []).filter((f) => classifyEventMediaKind(f) !== "audio");
+    const audioMediaPool = (mediaCatalog.media || []).filter((f) => classifyEventMediaKind(f) === "audio");
     const remaining = await clearExtraEventsKeepAtMostOne(ui);
     const createdNames = new Set();
     const deferredLinks = [];
     let uploadedThumbCount = 0;
     let uploadedMediaCount = 0;
+    let uploadedAudioCount = 0;
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -4849,17 +4870,28 @@
       let hintField = eventFieldForLabel(card, "힌트", "input:not([type='file']):not([type='hidden']),textarea,[contenteditable='true']");
       await setExact(hintField, item.hint, `${itemLabel} 힌트`);
 
-      // 2) 연출 미디어 업로드 (이미지/이벤트/{S|US}/media 매칭 파일이 있을 때만: 이미지·MP4 영상·사운드 자동 분기)
-      const mediaFile = matchEventAssetFile(mediaCatalog.media, i + 1, item.name, items);
-      let mediaUploadRes = null;
-      if (mediaFile) {
-        mediaUploadRes = await uploadEventSceneMedia(i, mediaFile, item, itemLabel, ui);
-        if (mediaUploadRes) uploadedMediaCount += 1;
+      // 2) 연출 미디어 업로드 (이미지/이벤트/{S|US}/media 매칭 파일 자동 분기: 사운드 MP3 + 루프 이미지 WebP 동시 업로드 지원)
+      const visualFile = matchEventAssetFile(visualMediaPool, i + 1, item.name, items);
+      const audioFile = (!visualFile || classifyEventMediaKind(visualFile) !== "video")
+        ? matchEventAssetFile(audioMediaPool, i + 1, item.name, items)
+        : null;
+      let audioUploadRes = null;
+      let visualUploadRes = null;
+      if (audioFile) {
+        audioUploadRes = await uploadEventSceneMedia(i, audioFile, item, itemLabel, ui);
+        if (audioUploadRes) uploadedAudioCount += 1;
+        card = await ensureEventEntryExpanded(i);
+        await waitFor(() => !findEventMediaUploadModal(card), 2000, 80);
+        await sleep(220);
+      }
+      if (visualFile) {
+        visualUploadRes = await uploadEventSceneMedia(i, visualFile, item, itemLabel, ui);
+        if (visualUploadRes) uploadedMediaCount += 1;
         card = await ensureEventEntryExpanded(i);
       }
 
-      const expectedScene = mediaUploadRes?.insertedMarkdown
-        ? injectImageAboveDialogue(item.scene, mediaUploadRes.insertedMarkdown)
+      const expectedScene = visualUploadRes?.insertedMarkdown
+        ? injectImageAboveDialogue(item.scene, visualUploadRes.insertedMarkdown)
         : item.scene;
       if (expectedScene.length > 1000) {
         throw new Error(`${itemLabel}: 연출 텍스트+이미지 주소 길이가 1000자를 넘습니다. (${expectedScene.length}자)`);
@@ -4871,8 +4903,8 @@
 
       await setExact(sceneField, expectedScene, `${itemLabel} 연출`);
 
-      const desiredMediaPrompt = mediaUploadRes
-        ? formatEventMediaPrompt(item.mediaPrompt, mediaUploadRes, item.name)
+      const desiredMediaPrompt = (visualUploadRes || audioUploadRes)
+        ? formatEventMediaPrompt(item.mediaPrompt, visualUploadRes, item.name, audioUploadRes)
         : (/^(?:!\[|\[영상\]|\[사운드\])/.test(String(item.mediaPrompt || "").trim()) ? item.mediaPrompt : "");
       if (mediaPromptField && (desiredMediaPrompt || readValue(mediaPromptField))) {
         await setExact(mediaPromptField, desiredMediaPrompt, `${itemLabel} 미디어 설명 프롬프트`);
@@ -4897,10 +4929,11 @@
       }
 
       createdNames.add(item.name);
-      if ((i + 1) % 10 === 0 || i === items.length - 1 || thumbFile || mediaFile) {
+      if ((i + 1) % 10 === 0 || i === items.length - 1 || thumbFile || visualFile || audioFile) {
         const mediaNote = [
           thumbFile ? `썸네일(${thumbFile.name})` : "",
-          mediaUploadRes ? `연출 ${mediaUploadRes.kind === "video" ? "영상" : mediaUploadRes.kind === "audio" ? "사운드" : "이미지"}(${mediaFile.name})` : "",
+          visualUploadRes ? `연출 ${visualUploadRes.kind === "video" ? "영상" : "이미지"}(${visualFile.name})` : "",
+          audioUploadRes ? `연출 사운드(${audioFile.name})` : "",
         ].filter(Boolean).join(" + ");
         ui.log(`이벤트 ${i + 1}/${items.length}: ‘${item.name}’ 입력·검증 완료${mediaNote ? ` · ${mediaNote}` : ""}`, "ok");
       }
@@ -4919,8 +4952,8 @@
     if (deferredLinks.length) {
       ui.log(`이벤트 후행 연결 ${deferredLinks.length}건 추가 반영 완료`, "ok");
     }
-    if (uploadedThumbCount || uploadedMediaCount) {
-      ui.log(`이벤트 미디어 총괄: 썸네일 ${uploadedThumbCount}개 · 연출 미디어 ${uploadedMediaCount}개 업로드 완료`, "ok");
+    if (uploadedThumbCount || uploadedMediaCount || uploadedAudioCount) {
+      ui.log(`이벤트 미디어 총괄: 썸네일 ${uploadedThumbCount}개 · 연출 비주얼 ${uploadedMediaCount}개 · 연출 사운드 ${uploadedAudioCount}개 업로드 완료`, "ok");
     }
   }
 
